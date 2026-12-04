@@ -6,7 +6,11 @@ import { defaultTimers } from '../../utils/timers.js';
 const MAX_PENDING = 100; // audio chunks kept while the socket is (re)connecting
 const MAX_ATTEMPTS = 30;
 const OUTPUT_RATE = 24000; // Gemini Live speaks 24 kHz mono PCM16
-const MODEL = 'models/gemini-3.5-live-translate-preview';
+export const GEMINI_MODELS = Object.freeze({
+  new: 'models/gemini-4-live-translate', // stable since December 2026
+  old: 'models/gemini-3.5-live-translate-preview', // the previous preview, kept as a fallback
+});
+const MODEL = GEMINI_MODELS.new;
 const SWAP_QUIET_MS = 1200; // the live connection is handed over when nothing came from it for this long
 const QUIET_MS = 1500; // after the end of the stream: the last words are over when nothing came for this long
 // The account has no credit left (« Your prepayment credits are depleted », close code 1011): retrying cannot help, the user must top up.
@@ -53,8 +57,8 @@ function decodeText(data) {
  * @param {Function} [opts.WebSocketImpl]
  */
 export default class GeminiLiveSession {
-  constructor({ target, transcribeInput = false, echo = false, voice = '', apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers = defaultTimers, WebSocketImpl, quietMs = QUIET_MS, swapQuietMs = SWAP_QUIET_MS }) {
-    Object.assign(this, { target, transcribeInput, echo, voice, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers, quietMs, swapQuietMs });
+  constructor({ target, transcribeInput = false, echo = false, voice = '', model = MODEL, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers = defaultTimers, WebSocketImpl, quietMs = QUIET_MS, swapQuietMs = SWAP_QUIET_MS }) {
+    Object.assign(this, { target, transcribeInput, echo, voice, model, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers, quietMs, swapQuietMs });
     this.WebSocketImpl = WebSocketImpl ?? globalThis.WebSocket;
     this.ws = null;
     this.ready = false; // setupComplete received
@@ -93,7 +97,7 @@ export default class GeminiLiveSession {
       // The transcription switches belong to `setup` itself (the server rejects them inside generationConfig, error 1007);
       // the translation settings belong to generationConfig.
       const setup = {
-        model: MODEL,
+        model: this.model,
         generationConfig: {
           responseModalities: ['AUDIO'],
           translationConfig: { targetLanguageCode: this.target, echoTargetLanguage: this.echo },

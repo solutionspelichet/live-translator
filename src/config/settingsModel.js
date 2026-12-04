@@ -47,6 +47,7 @@ export function engineOptions(settings) {
     doubaoVoices: sanitizeDoubaoVoices(settings.doubaoVoices),
     mistralVoices: sanitizeMistralVoices(settings.mistralVoices),
     geminiVoice: sanitizeGeminiVoice(settings.geminiVoice),
+    geminiModel: settings.geminiModel === 'old' ? 'old' : 'new',
     mistralGlossary: String(settings.mistralGlossary ?? ''),
     mistralAutoContext: settings.mistralAutoContext !== false,
     endpointingMs,
@@ -77,6 +78,7 @@ export const STRATEGIES = Object.freeze({
 export const DEFAULT_SETTINGS = Object.freeze({
   doubaoVoiceKind: 'clone', // 'clone' (the cloned voice of the BytePlus console) | 'preset' (a voice of the BytePlus list) | 'auto' (the model clones each speaker's voice by itself — experiment)
   doubaoVoices: Object.freeze({}), // preset voice chosen per language spoken: { fr: 'fr_female_…', zh: 'zh_female_…' }
+  geminiModel: 'new', // 'new' = gemini-4-live-translate, 'old' = the previous preview (fallback)
   geminiVoice: '', // Gemini live voice (a prebuilt voice name; '' = the model's own voice)
   mistralVoices: Object.freeze({}), // Mistral voice chosen per language spoken: { fr: '<voice id>' } (none = the app picks a neutral one)
   uiLang: null, // interface language chosen with the flags: 'fr' | 'en' | 'zh' (null = follow the phone: Chinese or English if the phone is set so, else French)
@@ -181,6 +183,7 @@ export function sanitizeSettings(raw) {
     doubaoVoices: sanitizeDoubaoVoices(input.doubaoVoices),
     mistralVoices: sanitizeMistralVoices(input.mistralVoices),
     geminiVoice: sanitizeGeminiVoice(input.geminiVoice),
+    geminiModel: input.geminiModel === 'old' ? 'old' : 'new',
     theme: ['system', 'light', 'dark'].includes(input.theme) ? input.theme : DEFAULT_SETTINGS.theme,
     voiceLayout: input.voiceLayout === 'side' ? 'side' : 'face',
     strategy: STRATEGIES[input.strategy] && STRATEGIES[input.strategy].available !== false ? input.strategy : DEFAULT_SETTINGS.strategy,

@@ -91,11 +91,11 @@ export async function testGeminiKey(key, { fetchImpl = fetch, base = 'https://ge
   const valid = await check('Gemini', () => get('Gemini', `${base}/models?pageSize=1`, headers, fetchImpl).then(() => 'clé valide'));
   if (!valid.ok) return valid;
   try {
-    await get('Gemini', `${base}/models/gemini-3.5-live-translate-preview`, headers, fetchImpl);
+    await get('Gemini', `${base}/models/gemini-4-live-translate`, headers, fetchImpl);
     return { ok: true, message: 'clé valide · modèle de traduction en direct disponible' };
   } catch (err) {
     if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
-      return { ok: false, message: "clé valide, mais ce compte n'a pas accès au modèle gemini-3.5-live-translate-preview" };
+      return { ok: false, message: "clé valide, mais ce compte n'a pas accès au modèle gemini-4-live-translate" };
     }
     return { ok: true, message: 'clé valide (disponibilité du modèle non vérifiable)' };
   }

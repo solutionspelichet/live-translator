@@ -153,7 +153,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
     audio.setVoiceSpeed(settings.voiceSpeed);
     audio.setOutputMode(settings.outputMode);
     return e;
-  }, [languages.A, languages.B, settings.strategy, settings.geminiVoice]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [languages.A, languages.B, settings.strategy, settings.geminiVoice, settings.geminiModel]); // eslint-disable-line react-hooks/exhaustive-deps
   const [state, setState] = useState(STATE.IDLE);
   const [activeSide, setActiveSide] = useState(null);
   const [level, setLevel] = useState(0);

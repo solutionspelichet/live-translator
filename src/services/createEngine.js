@@ -11,7 +11,7 @@ import LanguageSpotter from './live/LanguageSpotter';
 import DeepLClient from './translate/DeepLClient';
 import ElevenLabsClient from './tts/ElevenLabsClient';
 import LiveTranslationEngine from './LiveTranslationEngine';
-import GeminiLiveSession from './live/GeminiLiveSession';
+import GeminiLiveSession, { GEMINI_MODELS } from './live/GeminiLiveSession';
 import OpenAiLiveSession from './live/OpenAiLiveSession';
 import DoubaoLiveSession from './live/DoubaoLiveSession';
 import MistralLiveHub from './live/MistralLiveHub';
@@ -63,7 +63,7 @@ export default function createEngine(languages, options = {}, strategy = 'classi
       profile: GEMINI_LIVE,
       muteWhilePlaying: options.muteWhilePlaying,
       lowBandwidth: options.lowBandwidth,
-      createSession: (opts) => new GeminiLiveSession({ ...opts, voice: options.geminiVoice, url: env.geminiLiveWsUrl, apiKey: env.geminiKey, timers: BackgroundTimers }),
+      createSession: (opts) => new GeminiLiveSession({ ...opts, voice: options.geminiVoice, model: options.geminiModel === 'old' ? GEMINI_MODELS.old : GEMINI_MODELS.new, url: env.geminiLiveWsUrl, apiKey: env.geminiKey, timers: BackgroundTimers }),
     });
   }
   if (strategy === 'mistral') {

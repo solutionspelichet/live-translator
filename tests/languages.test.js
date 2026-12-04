@@ -61,6 +61,7 @@ test('sanitizeSettings keeps valid values', () => {
     voiceCatchUp: true,
     mistralVoices: {},
     geminiVoice: '',
+    geminiModel: 'new',
     elevenVoiceForAll: false,
     mistralQuality: 'best',
     lowBandwidth: false,
@@ -256,4 +257,12 @@ test('geminiVoice: a voice of the list, else the model\'s own (empty)', async ()
   assert.equal(sanitizeSettings({}).geminiVoice, '');
   assert.equal(engineOptions({ geminiVoice: 'Puck' }).geminiVoice, 'Puck');
   assert.equal(engineOptions({}).geminiVoice, '');
+});
+
+test('geminiModel: the new translate model unless the old preview is chosen', async () => {
+  const { sanitizeSettings, engineOptions } = await import('../src/config/settingsModel.js');
+  assert.equal(sanitizeSettings({}).geminiModel, 'new');
+  assert.equal(sanitizeSettings({ geminiModel: 'old' }).geminiModel, 'old');
+  assert.equal(sanitizeSettings({ geminiModel: 'x' }).geminiModel, 'new');
+  assert.equal(engineOptions({ geminiModel: 'old' }).geminiModel, 'old');
 });

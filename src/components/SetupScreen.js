@@ -50,6 +50,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const [doubaoVoices, setDoubaoVoices] = useState(settings.doubaoVoices ?? {});
   const [mistralVoices, setMistralVoices] = useState(settings.mistralVoices ?? {});
   const [geminiVoice, setGeminiVoice] = useState(settings.geminiVoice ?? '');
+  const [geminiModel, setGeminiModel] = useState(settings.geminiModel === 'old' ? 'old' : 'new');
   const [mistralVoiceList, setMistralVoiceList] = useState({}); // language → voices of the Mistral account
   const [uiLang, setUiLang] = useState(settings.uiLang ?? defaultLocale());
   const web = Platform.OS === 'web'; // the browser version: no microphone source / Bluetooth choice, no split output, no background service
@@ -134,7 +135,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           : strategy === 'doubao'
             ? ' Doubao (BytePlus Seed LiveInterpret 2.0) traduit directement la parole en parole avec une voix clonée que vous avez enrôlée dans la console BytePlus (identifiant « speaker_id »). Une des deux langues doit être le chinois ou l\'anglais ; seuls chinois ↔ français et chinois → anglais sont éprouvés. Chaque session entend une seule langue : en mains libres, deux sessions tournent (une par sens). Prix non publié : renseignez-le dans l\'écran Consommation. Fonction nouvelle : renvoyez-moi le journal si quelque chose cloche.'
           : strategy === 'gemini'
-            ? ' Gemini traduit directement la parole en parole (modèle gemini-3.5-live-translate-preview, environ 0,005 $ par minute d\'audio envoyé et 0,03 $ par minute de voix traduite, un niveau gratuit existe ; deux sessions en mains libres). Il est censé rester muet quand on parle déjà la langue cible ; un filtre coupe les répétitions qui restent. Vos voix ElevenLabs, DeepL et Deepgram ne servent pas dans ce mode. Fonction nouvelle, en préversion chez Google : renvoyez-moi le journal si quelque chose cloche.'
+            ? ' Gemini traduit directement la parole en parole (modèle gemini-4-live-translate par défaut, environ 0,005 $ par minute d\'audio envoyé et 0,03 $ par minute de voix traduite, un niveau gratuit existe ; deux sessions en mains libres). Il est censé rester muet quand on parle déjà la langue cible ; un filtre coupe les répétitions qui restent. Vos voix ElevenLabs, DeepL et Deepgram ne servent pas dans ce mode. Fonction nouvelle, en préversion chez Google : renvoyez-moi le journal si quelque chose cloche.'
             : ''}
           {strategy === 'openai'
             ? ` ${t("OpenAI traduit directement la parole en parole (modèle gpt-realtime-translate, environ 0,034 $ par minute d'audio envoyé, deux fois plus en mains libres). Langues parlées possibles : {list}. Vos voix ElevenLabs, DeepL et Deepgram ne servent pas dans ce mode. Fonction nouvelle : renvoyez-moi le journal si quelque chose cloche.", { list: LIVE_OUTPUT_LANGUAGES.map((c) => getLanguage(c).label).join(', ') })}`
@@ -195,6 +196,12 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         )}
         {strategy === 'gemini' && (
           <>
+            <Text style={styles.label}>Modèle de Gemini</Text>
+            <View style={styles.row}>
+              <Chip label="Gemini 4 Live Translate" on={geminiModel === 'new'} onPress={() => setGeminiModel('new')} />
+              <Chip label="Ancien (3.5 préversion)" on={geminiModel === 'old'} onPress={() => setGeminiModel('old')} />
+            </View>
+            <Hint>Gemini 4 Live Translate (décembre 2026) : délai annoncé de moins de 2 s avant le début de la traduction, au lieu de plus de 3 s, et meilleur traitement de l'écho. Si le service le refuse ou si la traduction se dégrade, repassez sur l'ancien modèle.</Hint>
             <Text style={styles.label}>Voix de Gemini</Text>
             <Select
               value={geminiVoice || null}
@@ -667,7 +674,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           onPress={async () => {
             setSaving(true);
             await saveKeys(values);
-            const saved = await saveSettings({ ...settings, strategy, languages, background, micGain, voiceVolume, voiceSpeed, voiceCatchUp, input, micSource, micAgc, streamVoice, speed, muteWhilePlaying, outputMode: web ? 'stereo' : outputMode, elevenVoiceForAll, mistralQuality, mistralGlossary, mistralAutoContext, mistralTranslator, lowBandwidth, voiceBySpeaker, theme, uiLang, doubaoVoiceKind, doubaoVoices, mistralVoices, geminiVoice, recentPairs: rememberPair(settings.recentPairs, languages) });
+            const saved = await saveSettings({ ...settings, strategy, languages, background, micGain, voiceVolume, voiceSpeed, voiceCatchUp, input, micSource, micAgc, streamVoice, speed, muteWhilePlaying, outputMode: web ? 'stereo' : outputMode, elevenVoiceForAll, mistralQuality, mistralGlossary, mistralAutoContext, mistralTranslator, lowBandwidth, voiceBySpeaker, theme, uiLang, doubaoVoiceKind, doubaoVoices, mistralVoices, geminiVoice, geminiModel, recentPairs: rememberPair(settings.recentPairs, languages) });
             setSaving(false);
             onDone(saved);
           }}

@@ -61,7 +61,7 @@ test('connects with the key in the URL, sends the setup (target language, silent
   sockets[0].open();
   assert.deepEqual(sockets[0].sent[0], {
     setup: {
-      model: 'models/gemini-3.5-live-translate-preview',
+      model: 'models/gemini-4-live-translate',
       generationConfig: {
         responseModalities: ['AUDIO'],
         translationConfig: { targetLanguageCode: 'zh-Hans', echoTargetLanguage: false },
