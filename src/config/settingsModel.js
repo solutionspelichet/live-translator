@@ -186,7 +186,7 @@ export function sanitizeSettings(raw) {
     geminiModel: input.geminiModel === 'old' ? 'old' : 'new',
     theme: ['system', 'light', 'dark'].includes(input.theme) ? input.theme : DEFAULT_SETTINGS.theme,
     voiceLayout: input.voiceLayout === 'side' ? 'side' : 'face',
-    strategy: STRATEGIES[input.strategy] && STRATEGIES[input.strategy].available !== false ? input.strategy : DEFAULT_SETTINGS.strategy,
+    strategy: STRATEGIES[input.strategy] ? input.strategy : DEFAULT_SETTINGS.strategy,
     autoStop: typeof input.autoStop === 'boolean' ? input.autoStop : DEFAULT_SETTINGS.autoStop,
     background: typeof input.background === 'boolean' ? input.background : DEFAULT_SETTINGS.background,
     micGain: sanitizeGain(gain),

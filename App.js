@@ -24,6 +24,7 @@ import { shareTextFile } from './src/services/DocumentExport';
 import EventLog from './src/services/EventLog';
 import HistoryStore from './src/services/HistoryStore';
 import TranslationMeetingService from './src/services/TranslationMeetingService';
+import ActiveMeeting from './src/services/meetings/ActiveMeeting';
 import UsageTracker from './src/services/UsageTracker';
 import createEngine from './src/services/createEngine';
 import { AUTO, STATE } from './src/services/TranslationEngine';
@@ -45,12 +46,23 @@ import AlertHost from './src/web/AlertHost';
 import { cardShadow, palette, resolveTheme, setTheme, themedStyles } from './src/theme';
 import { setFontsReady } from './src/theme/fonts';
 import LanguageFlags from './src/i18n/LanguageFlags';
-import { Text } from './src/i18n/Text';
+import { Plain, Text } from './src/i18n/Text';
 import { defaultLocale, setLocale, t } from './src/i18n';
 
+/** Keeps the screen on while it is mounted: only during a turn of the translator or a meeting being recorded (not in every tab). */
+function StayAwake() {
+  useKeepAwake(undefined, { suppressDeactivateWarnings: true });
+  return null;
+}
+
+const LOCK_RELEASE_MS = 30000; // wake locks released this long after the last turn ended
+
+// « Écouteurs requis » is said once per launch, not each time the voice screen comes back.
+let headphonesWarned = false;
+
 export default function App() {
-  useKeepAwake();
   const [ready, setReady] = useState(false);
+  const [meetingOn, setMeetingOn] = useState(ActiveMeeting.active); // a meeting is being recorded (📝 Réunions)
   const [fontsLoaded, fontsError] = useFonts({ Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold });
   setFontsReady(fontsLoaded);
   const [tab, setTab] = useState('voice'); // bottom navigation: voice (translator) | text | tools | meetings | settings
@@ -71,6 +83,7 @@ export default function App() {
   }
   setLocale(previewLang ?? settings.uiLang ?? defaultLocale()); // the interface language (flags), read by every screen when it renders
 
+  useEffect(() => ActiveMeeting.subscribe(() => setMeetingOn(ActiveMeeting.active)), []);
   useEffect(() => {
     Promise.all([loadStoredKeys(), loadSettings().then(setSettings), UsageTracker.load(), EventLog.load()]).finally(() => setReady(true));
   }, []);
@@ -80,6 +93,29 @@ export default function App() {
   const save = (next) => {
     EventLog.add(`réglages enregistrés : service ${next.strategy} · sortie ${next.outputMode}`);
     return saveSettings(next).then(setSettings);
+  };
+  // Changing tab. Leaving the settings without saving drops the theme / language being previewed. The voice screen opens the
+  // microphone: while a meeting records, it must be stopped (and saved) first — never two captures at once.
+  const goTo = (next) => {
+    if (next === tab) return;
+    const leave = () => {
+      if (tab === 'settings') {
+        setPreviewTheme(null);
+        setPreviewLang(null);
+      }
+      setTab(next);
+    };
+    if (next !== 'voice' || !ActiveMeeting.active) return leave();
+    Alert.alert(t('Réunion en cours'), t("Une réunion est en cours d'enregistrement : l'arrêter et l'enregistrer ?"), [
+      { text: t('Annuler'), style: 'cancel' },
+      {
+        text: t('Arrêter et enregistrer'),
+        onPress: () =>
+          ActiveMeeting.stop()
+            .then(leave)
+            .catch((error) => Alert.alert(t('Erreur'), describeError(error))),
+      },
+    ]);
   };
   const setup = (
     <SetupScreen
@@ -91,7 +127,7 @@ export default function App() {
         setPreviewLang(null);
         setSettings(saved);
         setVersion((v) => v + 1);
-        setTab('voice');
+        goTo('voice');
       }}
     />
   );
@@ -111,15 +147,16 @@ export default function App() {
   };
   let body;
   if (tab === 'settings') body = setup;
-  else if (tab === 'meetings') body = <MeetingsScreen settings={settings} onSettingsChange={save} onClose={() => setTab('voice')} />;
+  else if (tab === 'meetings') body = <MeetingsScreen settings={settings} onSettingsChange={save} onClose={() => goTo('voice')} />;
   else if (tab === 'text') body = <TextScreen settings={settings} />;
-  else if (tab === 'tools') body = <ToolsScreen settings={settings} onOpenSettings={() => setTab('settings')} />;
-  else body = <Translator key={version} settings={settings} onSettingsChange={save} onOpenSettings={() => setTab('settings')} onOpenMeetings={() => setTab('meetings')} />;
+  else if (tab === 'tools') body = <ToolsScreen settings={settings} onOpenSettings={() => goTo('settings')} />;
+  else body = <Translator key={version} settings={settings} onSettingsChange={save} onOpenSettings={() => goTo('settings')} onOpenMeetings={() => goTo('meetings')} />;
   return (
     <View style={[styles.flex, { backgroundColor: palette().bg }]}>
       {bar}
       <View style={styles.flex}>{body}</View>
-      <TabBar tab={tab} onTab={setTab} theme={settings.theme} onTheme={cycleTheme} />
+      <TabBar tab={tab} onTab={goTo} theme={settings.theme} onTheme={cycleTheme} />
+      {meetingOn && <StayAwake />}
       {Platform.OS === 'web' && <AlertHost />}
     </View>
   );
@@ -186,10 +223,15 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
       .then(() => (Platform.OS === 'web' ? null : micIdle.verifySoon())) // the recorder just started: make sure it delivers sound, not zeros
       .then(() => {
         // Optional and non-blocking: must never get in the way of the microphone.
-        if (settings.background) BackgroundService.start();
+        // The notification / foreground service only: the wake locks are taken while a turn runs (see `holdLocks` below).
+        if (settings.background) BackgroundService.start({ locks: false });
       })
-      .then(() => audio.hasHeadphones())
-      .then((ok) => ok || Alert.alert(t('Écouteurs requis'), t('Connectez les écouteurs Bluetooth : sans eux, la voix sortira du haut-parleur sur les deux canaux.')))
+      .then(() => (headphonesWarned ? true : audio.hasHeadphones()))
+      .then((ok) => {
+        if (ok) return;
+        headphonesWarned = true;
+        Alert.alert(t('Écouteurs requis'), t('Connectez les écouteurs Bluetooth : sans eux, la voix sortira du haut-parleur sur les deux canaux.'));
+      })
       .catch((e) => Alert.alert('Audio', String(e.message ?? e)));
 
     // Going to the background / turning the screen off must NOT stop anything: the foreground
@@ -201,10 +243,27 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
       micIdle.onAppState(next); // back in the foreground: open the mic again
     });
 
+    // Battery: the CPU / Wi-Fi wake locks are held while a turn runs, and released 30 s after it ends (the foreground service stays).
+    let lockTimer = null;
+    const holdLocks = (state) => {
+      if (!settings.background || Platform.OS === 'web') return;
+      if (state !== STATE.IDLE) {
+        BackgroundTimers.clearTimeout(lockTimer);
+        lockTimer = null;
+        if (!BackgroundService.lockWanted) BackgroundService.acquireLocks?.();
+      } else if (!lockTimer && BackgroundService.lockWanted) {
+        lockTimer = BackgroundTimers.setTimeout(() => {
+          lockTimer = null;
+          if (engine.state === STATE.IDLE) BackgroundService.releaseLocks?.();
+        }, LOCK_RELEASE_MS);
+      }
+    };
+
     const off = engine.subscribe((ev) => {
       if (ev.type === 'state') {
         EventLog.add(`état: ${ev.state}`);
         micIdle.onState(ev.state);
+        holdLocks(ev.state);
         setState(ev.state);
         setActiveSide(ev.side);
         if (ev.state === STATE.STARTING) setTexts({ [SIDE.A]: '', [SIDE.B]: '' });
@@ -237,7 +296,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
       } else if (ev.type === 'mic-stuck') {
         // Android keeps the microphone muted while the app is in the background: renew the foreground service + wake locks and buzz,
         // the screen being off the user has no other way to know.
-        BackgroundService.start().catch(() => {});
+        BackgroundService.start({ locks: false }).catch(() => {}); // the locks come back with it if a turn holds them
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
       } else if (ev.type === 'note') {
         EventLog.add(ev.text);
@@ -253,6 +312,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
     });
     return () => {
       off();
+      BackgroundTimers.clearTimeout(lockTimer);
       appState.remove();
       micIdle.dispose();
       engine.sleep();
@@ -436,6 +496,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
   return (
     <View style={[styles.flex, { backgroundColor: c.bg }]}>
       <StatusBar style={c.scheme === 'dark' ? 'light' : 'dark'} />
+      {state !== STATE.IDLE && <StayAwake />}
       <TelemetryBar
         strategy={settings.strategy}
         state={state}
@@ -477,37 +538,45 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
         <View style={styles.diag} pointerEvents="box-none">
           <View style={styles.diagBar}>
             <Pressable style={styles.diagClose} onPress={() => setDiag(null)} hitSlop={12} accessibilityRole="button" accessibilityLabel={t('Fermer le journal')}>
-              <Text style={styles.diagCloseText}>✕ Fermer</Text>
+              <Text style={styles.diagCloseText}>{`✕ ${t('Fermer')}`}</Text>
             </Pressable>
           <Pressable
             style={styles.diagShare}
-            onPress={async () => {
-              const all = EventLog.all().join('\n');
-              const day = new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-');
-              try {
-                await shareTextFile(`journal-dualcast-${day}`, 'Journal DualCast', all); // a file: a long journal does not fit in a message
-              } catch {
-                Share.share({ title: 'Journal DualCast', message: EventLog.all().slice(-600).join('\n') }).catch(() => {});
-              }
+            onPress={() => {
+              const share = async () => {
+                const all = EventLog.all().join('\n');
+                const day = new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-');
+                try {
+                  await shareTextFile(`journal-dualcast-${day}`, 'Journal DualCast', all); // a file: a long journal does not fit in a message
+                } catch {
+                  Share.share({ title: 'Journal DualCast', message: EventLog.all().slice(-600).join('\n') }).catch(() => {});
+                }
+              };
+              // Privacy: say what is in it before it leaves the phone.
+              Alert.alert(t('Partager le journal complet'), t('Le journal contient des extraits de vos conversations.'), [
+                { text: t('Annuler'), style: 'cancel' },
+                { text: t('Partager'), onPress: share },
+              ]);
             }}
             hitSlop={10}
             accessibilityRole="button"
+            accessibilityHint={t('Le journal contient des extraits de vos conversations.')}
           >
             <Text style={styles.diagShareText}>Partager le journal complet</Text>
           </Pressable>
           </View>
           <ScrollView style={styles.diagScroll} nestedScrollEnabled>
-          <Text style={styles.diagText}>
-            {`micro: ${diag.micRunning ? 'ouvert' : 'FERMÉ'} · paquets: ${diag.chunks}`}
-            {diag.msSinceChunk != null ? ` · dernier il y a ${diag.msSinceChunk} ms` : ' · aucun paquet reçu'}
-            {`\nfréquence: ${diag.sampleRate} Hz · état: ${diag.state} · Deepgram: ${diag.stt ?? '—'}`}
-            {`\narrière-plan: ${settings.background ? BackgroundService.status : 'désactivé'}`}
-            {`\ncapture: ${diag.backend}`}
-            {`\nmicro choisi: ${settings.input?.name ?? 'téléphone (auto)'}`}
-            {`\nveille: verrou ${BackgroundService.lockHeld ? 'oui' : 'NON'} · batterie sans limite: ${Power.isIgnoringBatteryOptimizations() ? 'oui' : 'NON'} · gain micro: ×${Number(diag.gain).toFixed(1)}`}
-            {diag.micError ? `\nerreur micro: ${diag.micError}` : ''}
-            {`\n— journal —\n${EventLog.last(10).join('\n') || '(vide)'}`}
-          </Text>
+          <Plain style={styles.diagText}>
+            {`${t('micro : {s} · paquets : {n}', { s: diag.micRunning ? t('ouvert') : t('FERMÉ'), n: diag.chunks })}`}
+            {diag.msSinceChunk != null ? ` · ${t('dernier il y a {ms} ms', { ms: diag.msSinceChunk })}` : ` · ${t('aucun paquet reçu')}`}
+            {`\n${t('fréquence : {hz} Hz · état : {state}', { hz: diag.sampleRate, state: diag.state })} · Deepgram : ${diag.stt ?? '—'}`}
+            {`\n${t('arrière-plan : {s}', { s: settings.background ? BackgroundService.status : t('désactivé') })}`}
+            {`\n${t('capture : {s}', { s: diag.backend })}`}
+            {`\n${t('micro choisi : {s}', { s: settings.input?.name ?? t('téléphone (auto)') })}`}
+            {`\n${t('veille : verrou {lock} · batterie sans limite : {battery} · gain micro : ×{gain}', { lock: BackgroundService.lockHeld ? t('oui') : t('NON'), battery: Power.isIgnoringBatteryOptimizations() ? t('oui') : t('NON'), gain: Number(diag.gain).toFixed(1) })}`}
+            {diag.micError ? `\n${t('erreur micro : {err}', { err: diag.micError })}` : ''}
+            {`\n— ${t('journal')} —\n${EventLog.last(10).join('\n') || t('(vide)')}`}
+          </Plain>
           </ScrollView>
         </View>
       )}

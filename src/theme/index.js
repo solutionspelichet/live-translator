@@ -19,7 +19,7 @@ export const PALETTES = Object.freeze({
     textSoft: '#C5C9DA', // labels
     textMuted: '#8E94AB', // hints
     textFaint: '#7A8096', // small meta
-    placeholder: '#565C73',
+    placeholder: '#80869C', // ≥ 4.5:1 on surface / inset (WCAG AA)
     accent: '#4C5DF5',
     accentAlt: '#8B5CF6', // second stop of the accent gradient
     accentSoft: '#1B2040', // tinted background (icon chips, selected rows)
@@ -65,7 +65,7 @@ export const PALETTES = Object.freeze({
     textSoft: '#3C3F4C',
     textMuted: '#5F6475',
     textFaint: '#6B7083',
-    placeholder: '#A0A5B5',
+    placeholder: '#64697C', // ≥ 4.5:1 on surface / inset (WCAG AA)
     accent: '#4C5DF5',
     accentAlt: '#8B5CF6',
     accentSoft: '#E8EBFF',

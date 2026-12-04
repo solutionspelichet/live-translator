@@ -1,6 +1,7 @@
 import { Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { Text } from '../i18n/Text';
+import { t } from '../i18n';
 import { palette, themedStyles } from '../theme';
 import Icon from './Icon';
 
@@ -30,7 +31,7 @@ export default function TabBar({ tab, onTab, theme, onTheme }) {
           </Pressable>
         );
       })}
-      <Pressable style={styles.item} onPress={onTheme} accessibilityRole="button" accessibilityLabel="Thème clair ou sombre">
+      <Pressable style={styles.item} onPress={onTheme} accessibilityRole="button" accessibilityLabel={t('Thème clair ou sombre')}>
         <View style={styles.pill}>
           <Icon name={THEME_ICON[theme] ?? 'auto'} size={22} color={c.textMuted} stroke={1.7} />
         </View>

@@ -22,12 +22,38 @@ const withTimeout = (promise, label) =>
  * It is strictly optional: every step has a timeout and failures are swallowed, so this can
  * never prevent the microphone or the translation from working. `status` is shown in the
  * diagnostics panel.
+ *
+ * Battery: the CPU wake lock and the high-performance Wi-Fi lock are NOT held for the life of the app (up to 12 h) but only
+ * while something works — a turn of the translator (App.js takes them when the engine leaves IDLE and gives them back 30 s
+ * after it returns to IDLE) or a meeting being recorded (`start()` with the default `locks: true`, released by `stop()`).
  */
 const BackgroundService = {
   status: 'inactif',
   lockHeld: false,
+  lockWanted: false, // someone needs the locks now (a turn, a meeting): `start()` renews them
 
-  async start() {
+  /** Keep the CPU and Wi-Fi awake with the screen off (a foreground service alone doesn't). */
+  acquireLocks() {
+    this.lockWanted = true;
+    try {
+      this.lockHeld = Power.acquireWakeLocks();
+    } catch {
+      this.lockHeld = false;
+    }
+    if (this.status.startsWith('actif')) this.status = this.lockHeld ? 'actif (veille bloquée)' : 'actif (sans verrou de veille)';
+  },
+
+  releaseLocks() {
+    this.lockWanted = false;
+    try {
+      Power.releaseWakeLocks();
+    } catch {}
+    this.lockHeld = false;
+    if (this.status.startsWith('actif')) this.status = 'actif (veille libre au repos)';
+  },
+
+  /** @param {{locks?: boolean}} [opts] `locks: false` = the notification / foreground service only (the locks are renewed if wanted) */
+  async start({ locks = true } = {}) {
     this.status = 'démarrage…';
     try {
       // Android 13+: without this the notification is hidden, but the service still runs.
@@ -39,10 +65,9 @@ const BackgroundService = {
         }),
         'notification',
       );
-      // Keep the CPU and Wi-Fi awake with the screen off (a foreground service alone doesn't).
-      const locked = Power.acquireWakeLocks();
-      this.lockHeld = locked;
-      this.status = locked ? 'actif (veille bloquée)' : 'actif (sans verrou de veille)';
+      this.status = 'actif';
+      if (locks || this.lockWanted) this.acquireLocks();
+      else this.status = 'actif (veille libre au repos)';
     } catch (error) {
       this.status = `erreur: ${String(error.message ?? error)}`;
       console.warn('[BackgroundService] could not start:', error);
@@ -50,8 +75,7 @@ const BackgroundService = {
   },
 
   async stop() {
-    Power.releaseWakeLocks();
-    this.lockHeld = false;
+    this.releaseLocks();
     try {
       await withTimeout(RecordingNotificationManager.hide(), 'arrêt');
     } catch {}
