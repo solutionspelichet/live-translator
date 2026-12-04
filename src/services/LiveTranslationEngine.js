@@ -39,6 +39,10 @@ const other = (side) => (side === SIDE.A ? SIDE.B : SIDE.A);
  * @param {{playStream(stream, pan): Promise<void>, stopAll(): void}} deps.audio
  * @param {(opts) => {connect(), sendAudio(b64), close(): Promise<void>, abort(), status}} deps.createSession
  */
+const LOOP_WINDOW_MS = 45000;
+/** Words only (no case, spaces or punctuation): the same passage said again compares equal. */
+const loopKey = (text) => String(text ?? '').toLowerCase().replace(/[\s\p{P}]+/gu, '');
+
 export default class LiveTranslationEngine {
   constructor({ languages, mic, audio, createSession, profile = OPENAI_LIVE, timers = defaultTimers, idleStopMs = 300000, stallMs = 3000, noAudioMs = 1500, muteWhilePlaying = false, burstGapMs = 1500, tailMs = 200, gate = {}, lowBandwidth = false, sendGateOptions = {}, createSpotter = null }) {
     Object.assign(this, { createSpotter, lowBandwidth, sendGateOptions, languages, mic, audio, createSession, profile, timers, idleStopMs, stallMs, noAudioMs, muteWhilePlaying, burstGapMs, tailMs, gateOptions: gate });
@@ -391,6 +395,7 @@ export default class LiveTranslationEngine {
     }
     d.firstOutAt ??= Date.now();
     d.outText += delta;
+    if (this.checkLoop(turn, d)) return;
     // a translation exists: the transcript this session wrote is a real one (see LiveGate.confirmPeer)
     if (this.profile.ownTranscript && d.gate?.faithful !== false && delta.trim()) for (const x of turn.dirs) if (x !== d) x.gate?.confirmPeer?.();
     const released = d.gate ? d.gate.text('out', delta) : [];
@@ -403,6 +408,7 @@ export default class LiveTranslationEngine {
 
   onAudio(turn, d, samples, rate) {
     if (!this.alive(turn)) return;
+    if (d.looping) return this.armBurst(turn, d); // the service is saying the previous passage again: nothing of it is played
     d.rate = rate;
     d.stats.audio++;
     if (this.profile.usage.receive) this.recordUsage({ [this.profile.usage.receive]: samples.length / rate });
@@ -499,11 +505,48 @@ export default class LiveTranslationEngine {
     d.gate?.reset();
   }
 
+  /**
+   * Gemini 4 got stuck in a meeting: after the speaker switched language it said the SAME passage (same words heard, same translation,
+   * same 5.8 s of voice) every 10 s, three times, instead of translating what was said. A passage that repeats the previous one of this
+   * direction word for word (long enough not to be a real « yes, yes »), within 45 s, is that loop: its voice is cut and the session is
+   * replaced by a fresh one.
+   */
+  checkLoop(turn, d) {
+    if (d.looping) return true;
+    const last = d.lastPassage;
+    if (!last || Date.now() - last.at > LOOP_WINDOW_MS) return false;
+    const heard = loopKey(d.inText);
+    const said = loopKey(d.outText);
+    if (heard.length < 20 || said.length < 15) return false;
+    if (!last.heard.startsWith(heard) || !last.said.startsWith(said)) return false;
+    d.looping = true;
+    d.stream?.abort();
+    d.stream = null;
+    this.emit({ type: 'note', text: `${this.profile.label} ${d.from}→${d.to} : le service répète le passage précédent mot pour mot (boucle) → son coupé, session remplacée` });
+    if (typeof d.session?.restart === 'function') d.session.restart('boucle : le même passage répété');
+    return true;
+  }
+
   /** The words of the current passage go to the history and the journal; the voice carries on (no gap needed). */
   emitSegment(turn, d, soft = false) {
+    if (d.looping) {
+      if (!soft) {
+        this.emit({ type: 'note', text: `passage ${d.from}→${d.to} non lu (répétition du passage précédent par le service) : « ${excerpt(d.inText.trim())} »` });
+        d.gate?.trace.splice(0);
+        d.lastPassage.at = Date.now(); // a loop goes on: the next turn of it is caught too
+        d.looping = false;
+        d.delays = [];
+        d.inText = '';
+        d.outText = '';
+        d.firstOutAt = null;
+        d.firstAudioAt = null;
+      }
+      return;
+    }
     const real = !d.gate || d.gate.playing;
     const source = d.inText.trim();
     const translated = d.outText.trim();
+    if (!soft && source && translated) d.lastPassage = { heard: loopKey(source), said: loopKey(translated), at: Date.now() };
     if ((source || translated) && (real || !soft)) {
       this.emit({
         type: 'note',

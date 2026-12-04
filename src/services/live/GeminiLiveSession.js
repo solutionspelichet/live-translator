@@ -318,6 +318,25 @@ export default class GeminiLiveSession {
     } catch {}
   }
 
+  /**
+   * Drop the live connection and open a fresh one right away (the engine found this session stuck: it keeps saying the same passage
+   * again instead of translating the new speech). The audio of the gap is queued and sent to the new connection.
+   */
+  restart(reason = 'session bloquée') {
+    if (this.dead || this.closing) return false;
+    this.onNote?.(`Gemini live : ${reason} → nouvelle connexion`);
+    const old = this.ws;
+    this.ws = null; // its close is not a loss to reconnect from
+    this.ready = false;
+    try {
+      old?.close();
+    } catch {}
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.connect();
+    return true;
+  }
+
   lost(reason) {
     if (this.dead || this.closing) return;
     if (++this.attempts > MAX_ATTEMPTS) return this.fail(new ApiError('Gemini', 0, `connexion perdue (${reason})`));
