@@ -30,6 +30,7 @@ const decodeText = (data) => {
   for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
   return s;
 };
+const ECHO_WINDOW_MS = 25000; // what we spoke is kept this long to recognise it coming back into the microphone (see isEchoOfOutput)
 const NO_TEXT_AFTER_SEC = 8; // audio sent without a single word back: say so in the journal
 const NO_TEXT_VOICE_SEC = 5; // seconds of VOICE sent without a single word back: the transcription is mute, reconnect once
 
@@ -172,7 +173,10 @@ export default class MistralLiveHub {
   // ───────────── transcription ─────────────
 
   async connect() {
-    if (this.dead || this.ws || this.connecting) return;
+    // A reconnection that was waiting when the turn ended (close / abort) must not open a socket nobody will close.
+    if (this.dead || this.closing || this.ws || this.connecting) return;
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.connecting = true;
     const startedAt = this.now();
     let token = null;
@@ -190,7 +194,7 @@ export default class MistralLiveHub {
     }
     this.connecting = false;
     const mintedMs = this.now() - startedAt;
-    if (this.dead || this.ws) return;
+    if (this.dead || this.closing || this.ws) return; // closed while the token was asked: no socket afterwards
     let ws;
     try {
       const url = `${this.wsUrl}?model=${encodeURIComponent(MISTRAL_STT_MODEL)}`;
@@ -348,7 +352,11 @@ export default class MistralLiveHub {
     if (this.dead || this.closing) return;
     if (++this.attempts > MAX_ATTEMPTS) return this.fail(new ApiError('Mistral', 0, `connexion perdue (${reason})`));
     this.setStatus(`reconnecting (${reason || 'perdue'})`);
-    this.timers.setTimeout(() => this.connect(), Math.min(5000, 400 * this.attempts));
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = this.timers.setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, Math.min(5000, 400 * this.attempts));
   }
 
   fail(error) {
@@ -510,19 +518,22 @@ export default class MistralLiveHub {
       () => this.fetchImpl(`${this.baseUrl}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${this.apiKey}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
       { retries, baseDelayMs: 1000 }, // the plans have per-second limits: wait a second before asking again
     );
-    // A very slow network can leave a request hanging for a minute with every sentence behind it: give up after a while.
+    return this.withTimeout(request.then((res) => res.json()));
+  }
+
+  /** A very slow network can leave a request hanging for a minute with every sentence behind it: give up after a while. */
+  async withTimeout(request, service = 'Mistral') {
     let timer;
     const limit = new Promise((_, reject) => {
       timer = this.timers.setTimeout(() => {
-        const error = new ApiError('Mistral', 0, `délai dépassé (${Math.round(this.requestTimeoutMs / 1000)} s) : réseau trop lent`);
+        const error = new ApiError(service, 0, `délai dépassé (${Math.round(this.requestTimeoutMs / 1000)} s) : réseau trop lent`);
         error.timeout = true;
         reject(error);
       }, this.requestTimeoutMs);
     });
     request.catch(() => {}); // the abandoned request may still fail later: nobody listens
     try {
-      const res = await Promise.race([request, limit]);
-      return await res.json();
+      return await Promise.race([request, limit]);
     } finally {
       this.timers.clearTimeout(timer);
     }
@@ -538,12 +549,12 @@ export default class MistralLiveHub {
     if (hasNoLetters(text)) {
       // A number: no language of its own, the one of the previous sentence.
       const from = this.lastFrom === 'B' ? 'B' : 'A';
-      const r = await this.deepl.translateAuto(text, from === 'A' ? pair.b : pair.a);
+      const r = await this.withTimeout(Promise.resolve().then(() => this.deepl.translateAuto(text, from === 'A' ? pair.b : pair.a)), 'DeepL');
       count(text.length);
       return { from, text: r.text, third: false };
     }
     const first = guessDeeplTarget(text, pair.a, pair.b);
-    const r1 = await this.deepl.translateAuto(text, first);
+    const r1 = await this.withTimeout(Promise.resolve().then(() => this.deepl.translateAuto(text, first)), 'DeepL');
     count(text.length);
     const detected = String(r1.detected || '').toUpperCase();
     const isA = detected === code(pair.a);
@@ -551,7 +562,7 @@ export default class MistralLiveHub {
     const want = isA ? pair.b : pair.a; // from A → B, from B or a third language → A
     let out = r1.text;
     if (first !== want) {
-      out = (await this.deepl.translateAuto(text, want)).text;
+      out = (await this.withTimeout(Promise.resolve().then(() => this.deepl.translateAuto(text, want)), 'DeepL')).text;
       count(text.length);
     }
     return { from: isA ? 'A' : isB ? 'B' : 'other', text: out, third: !isA && !isB };
@@ -643,6 +654,7 @@ export default class MistralLiveHub {
     const session = thirdLanguage ? this.sessions.find((s) => s.target === pair.a) : this.sessions.find((s) => s.source === (verdict.from === 'A' ? pair.a : pair.b));
     if (!session) return null; // one direction only (tap mode) and the sentence is in the language it already speaks
     this.recent.push({ at: this.now(), text: verdict.text });
+    this.recent = this.recent.filter((r) => r.at >= this.now() - ECHO_WINDOW_MS); // isEchoOfOutput looks no further back
     this.heard.push({ source: text, translation: verdict.text });
     if (this.heard.length > 12) this.heard.shift();
     this.sinceNotes++;
@@ -824,8 +836,9 @@ export default class MistralLiveHub {
   }
 
   async get(path) {
-    const res = await fetchWithRetry('Mistral', () => this.fetchImpl(`${this.baseUrl}${path}`, { headers: { Authorization: `Bearer ${this.apiKey}` } }), { retries: 2, baseDelayMs: 1000 });
-    return res.json();
+    // Same patience as post(): a voice list that never comes must not hold every voice of the turn.
+    const request = fetchWithRetry('Mistral', () => this.fetchImpl(`${this.baseUrl}${path}`, { headers: { Authorization: `Bearer ${this.apiKey}` } }), { retries: 2, baseDelayMs: 1000 });
+    return this.withTimeout(request.then((res) => res.json()));
   }
 
   deliver(result) {
@@ -894,6 +907,8 @@ export default class MistralLiveHub {
 
   finishClose() {
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.setStatus('closed');
     const ws = this.ws;
     this.ws = null;
@@ -909,6 +924,8 @@ export default class MistralLiveHub {
     this.pending = [];
     this.timers.clearTimeout(this.closeTimer);
     this.timers.clearTimeout(this.pauseTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     const ws = this.ws;
     this.ws = null;
     try {

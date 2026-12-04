@@ -66,16 +66,26 @@ npm test
 
 ## Tester sur son téléphone, sans ordinateur (Android)
 
-1. GitHub (navigateur du téléphone) → onglet **Actions** → **Build Android APK** → **Run workflow**.
-2. Attendre ~10-15 min, ouvrir l'exécution terminée, télécharger l'artefact `dualcast-translate-apk` (un .zip).
-3. Dézipper (app Fichiers), ouvrir `app-release.apk`, autoriser « sources inconnues ».
-4. Au 1er lancement, coller les 3 clés API et les 2 voice ID (stockés dans le stockage sécurisé du téléphone).
+1. Télécharger le dernier APK depuis la version GitHub **`latest-apk`** (liens fixes, toujours le dernier build) :
+   - https://github.com/solutionspelichet/live-translator/releases/download/latest-apk/DualCast-Translate.apk
+   - ou, si le navigateur du téléphone reste bloqué sur « finalisation » d'un .apk :
+     https://github.com/solutionspelichet/live-translator/releases/download/latest-apk/DualCast-Translate.zip
+     (à dézipper avec l'app Fichiers).
+2. Ouvrir `DualCast-Translate.apk`, autoriser « sources inconnues ». Une mise à jour s'installe **par-dessus** l'ancienne version :
+   clés et réglages sont conservés.
+3. Au 1er lancement, saisir les clés API dans l'app (⚙︎ ; elles restent dans le stockage sécurisé du téléphone).
    Le bouton ⚙︎ au centre de l'écran rouvre cette page.
 
-Le build ne contient aucune clé : le dépôt étant public, ses artefacts le sont aussi.
+Pour lancer un nouveau build : GitHub → onglet **Actions** → **Build Android APK** → **Run workflow** (branche
+`claude/dualcast-translate-mobile-2jcupa`), ~10-15 min. Les tests unitaires passent d'abord ; s'ils échouent, rien n'est publié.
+
+Le build ne contient aucune clé : les clés se saisissent **uniquement dans l'app**. Le dépôt étant public, ses artefacts le sont aussi.
 (Alternative avec ordinateur : `npx eas-cli build --profile development --platform android`.)
 
-## Gestion des clés (`.env`)
+## Gestion des clés
+
+Les APK et la version web publiés ne contiennent **aucune clé** : elles se saisissent dans l'app (⚙︎) et restent sur l'appareil.
+Le fichier `.env` ci-dessous ne sert qu'au développement local.
 
 - `.env` est dans `.gitignore` ; seul `.env.example` (sans valeurs) est versionné.
 - Expo n'injecte que les variables préfixées `EXPO_PUBLIC_` et uniquement via `process.env.EXPO_PUBLIC_X` (accès statique).
@@ -221,7 +231,7 @@ dire vos traductions avec **votre** voix (au lieu d'attribuer les voix par langu
 - **OpenAI live** : un seul service, `gpt-realtime-translate`, qui traduit la parole en parole en continu. Une seule clé
   (`Clé OpenAI`, comme les autres : saisie dans l'app, jamais dans le build). Environ 0,034 $ la minute d'audio envoyé, plus 0,017 $ la minute pour la transcription du texte source (`gpt-realtime-whisper`, une seule fois
   même en mains libres : le compteur 📊 a une ligne dédiée, tarifs modifiables) — le son part aussi pendant les silences, donc arrêt automatique après 5 min sans parole.
-- **Gemini live (expérimental)** : un seul service, `gemini-3.5-live-translate-preview` (préversion chez Google), une seule clé (`Clé Gemini`, saisie dans l'app,
+- **Gemini live (expérimental)** : un seul service, `gemini-4-live-translate` par défaut (l'ancienne préversion `gemini-3.5-live-translate-preview` reste sélectionnable dans ⚙︎, en secours), une seule clé (`Clé Gemini`, saisie dans l'app,
   jamais dans le build ; ⚙︎ → « Tester mes clés » la vérifie sans rien facturer). Environ 0,0053 $ la minute d'audio envoyé et 0,0315 $ la minute de voix traduite reçue
   (niveau gratuit chez Google ; deux lignes de tarif modifiables dans 📊). Toutes les langues de l'app sont acceptées en sortie. Le micro part en 16 kHz, la voix revient en 24 kHz.
   En mains libres, les deux sessions (A→B et B→A) sont ouvertes avec `echoTargetLanguage: false` : le modèle est **censé rester muet quand on parle déjà la langue cible**, mais un essai avec plusieurs langues mélangées a montré du chinois relu en chinois :
@@ -354,8 +364,25 @@ architectures, donc un téléchargement qui aboutit sur une connexion mobile. Un
 compatible » : retirer `buildArchs` dans `app.json` rétablit l'APK universel.
 
 
-Chaque build publie l'APK comme version GitHub **`latest-apk`** (lien direct, pas de zip) en plus de l'artefact :
-`https://github.com/solutionspelichet/live-translator/releases/tag/latest-apk`. L'APK ne contient aucune clé (elles se saisissent dans l'app).
+Chaque build (workflow `android-apk.yml`, lancé à la main) publie :
+
+- la version GitHub **`latest-apk`**, mise à jour sur place (jamais supprimée, les liens restent valables) :
+  `https://github.com/solutionspelichet/live-translator/releases/download/latest-apk/DualCast-Translate.apk` et
+  `…/latest-apk/DualCast-Translate.zip` (le même APK dans un zip) ;
+- une version numérotée **`apk-<n° du build>`** avec les mêmes fichiers : les **10 dernières** sont gardées, pour revenir à un build
+  précédent. Le `versionCode` Android est le n° du build (`GITHUB_RUN_NUMBER`, voir `app.config.js`) : Android refuse d'installer un
+  numéro plus petit par-dessus, donc revenir en arrière demande de désinstaller d'abord (clés et réglages perdus, à ressaisir).
+
+L'APK ne contient aucune clé (elles se saisissent dans l'app).
+
+**Signature** : l'APK « release » est signé avec la **clé de débogage du modèle Android d'Expo** (`android/app/debug.keystore` du modèle `expo-template-bare-minimum`, copié par
+`expo prebuild`), la même à chaque build : chaque nouvel APK s'installe donc par-dessus le précédent. Cette clé est publique (la même
+pour tous les projets générés) : n'importe qui peut signer un APK qui s'installerait par-dessus. **N'installez DualCast Translate que
+depuis les versions de ce dépôt.** Passer à une clé privée obligerait chaque utilisateur à désinstaller l'app une fois.
+
+Entretien : Dependabot (`.github/dependabot.yml`) propose chaque semaine les mises à jour des actions GitHub (épinglées par SHA)
+et des paquets npm ; les montées de version d'Expo / React Native se font à la main (`npx expo install --fix`).
+`npm run lint` (ESLint, config Expo) et `npm run format:check` (Prettier) existent mais ne sont pas encore dans la CI.
 
 ## Statut
 

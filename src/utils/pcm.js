@@ -40,6 +40,52 @@ export function resampleLinear(input, fromRate, toRate) {
   return out;
 }
 
+/**
+ * The same linear resampler for a signal that arrives in pieces (a streamed voice): the fractional position and the last
+ * sample are carried from one piece to the next, so the result equals resampling the whole signal at once. Calling
+ * resampleLinear() on every piece restarted the phase at each one (a tiny click / pitch wobble every ~0.1 s).
+ */
+export class StreamResampler {
+  constructor(fromRate, toRate) {
+    this.fromRate = fromRate;
+    this.toRate = toRate;
+    this.step = fromRate / toRate;
+    this.pos = 0; // position of the next output sample, in input samples from the start of the next piece (-1..0: before it)
+    this.last = null; // last input sample of the previous piece
+  }
+
+  /** @param {Float32Array} input @returns {Float32Array} */
+  process(input) {
+    const n = input.length;
+    if (this.fromRate === this.toRate || n === 0) return input;
+    const { step, last } = this;
+    let pos = this.pos;
+    // Output samples whose two neighbours are known: position < n - 1 (the last one waits for the next piece).
+    const out = new Float32Array(pos < n - 1 ? Math.ceil((n - 1 - pos) / step) + 1 : 0);
+    let k = 0;
+    while (pos < n - 1 && k < out.length) {
+      const i0 = Math.floor(pos);
+      const frac = pos - i0;
+      const a = i0 < 0 ? last ?? input[0] : input[i0];
+      out[k++] = a * (1 - frac) + input[i0 + 1] * frac;
+      pos += step;
+    }
+    this.pos = pos - n;
+    this.last = input[n - 1];
+    return k === out.length ? out : out.subarray(0, k);
+  }
+
+  /** End of the signal: the samples still waiting for a next piece (held at the last value). */
+  flush() {
+    if (this.last == null || this.fromRate === this.toRate) return new Float32Array(0);
+    const count = this.pos < 0 ? Math.ceil(-this.pos / this.step) : 0;
+    const out = new Float32Array(count).fill(this.last);
+    this.pos = 0;
+    this.last = null;
+    return out;
+  }
+}
+
 /** Perceived loudness of a Float32 chunk, 0..1 (RMS, boosted because speech RMS is small). */
 export function rmsLevel(float32) {
   if (float32.length === 0) return 0;

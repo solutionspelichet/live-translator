@@ -12,6 +12,8 @@ import { AUTO, STATE } from './TranslationEngine.js';
 const SILENCE_LEVEL = 0.02;
 // Continuous speech never leaves a gap: cut a history segment (and a journal line) every so many translated characters.
 const SEGMENT_MAX_CHARS = 220;
+// A microphone restart that never answers must not block the stall monitor for the rest of the turn.
+const MIC_RESTART_TIMEOUT_MS = 5000;
 
 const excerpt = (text) => (text.length <= 100 ? text : `${text.slice(0, 50)} … ${text.slice(-50)}`);
 const clock = (ms) => (ms ? new Date(ms).toTimeString().slice(0, 8) + '.' + String(ms % 1000).padStart(3, '0') : '—');
@@ -132,6 +134,7 @@ export default class LiveTranslationEngine {
       auto,
       live: false,
       ended: false,
+      closed: false, // its sessions are closed (or cancelled): what they still send is ignored
       streams: new Set(),
       quietUntil: 0,
       quietUntilSpeaker: 0,
@@ -205,8 +208,17 @@ export default class LiveTranslationEngine {
     }
     // Language of the sound, spotted apart (Doubao): every gate gets it like the language a service announces.
     if (this.createSpotter && this.profile.ownTranscript) {
-      turn.spotter = this.createSpotter({ languages: this.languages, onLanguage: (code, strong) => this.onSpokenLanguage(turn, code, strong), onTranscript: (text, final) => this.onSpotterText(turn, text, final), onNote: (text) => this.emit({ type: 'note', text }) }) ?? null;
-      turn.spotter?.connect();
+      // A help only: if it cannot even start, the turn goes on without it (it must not stay on « Préparation… »).
+      try {
+        turn.spotter = this.createSpotter({ languages: this.languages, onLanguage: (code, strong) => this.onSpokenLanguage(turn, code, strong), onTranscript: (text, final) => this.onSpotterText(turn, text, final), onNote: (text) => this.emit({ type: 'note', text }) }) ?? null;
+        turn.spotter?.connect();
+      } catch (error) {
+        try {
+          turn.spotter?.abort();
+        } catch {}
+        turn.spotter = null;
+        this.emit({ type: 'note', text: `détection de la langue sur le son impossible à démarrer (${error?.message ?? error}) : le tour continue sans elle` });
+      }
     }
 
     const onChunk = ({ pcm16, sampleRate, level }) => {
@@ -292,8 +304,13 @@ export default class LiveTranslationEngine {
   }
 
   /** The service tells which language the speaker uses: every direction's gate knows it (a direction that outputs it only repeats). */
+  /** The turn whose sessions call back is still the current one, and its sessions are not closed (late events are ignored). */
+  alive(turn) {
+    return this.turnId === turn.id && !turn.closed;
+  }
+
   onSpokenLanguage(turn, code, strong = false) {
-    if (this.turnId !== turn.id) return;
+    if (!this.alive(turn)) return;
     for (const x of turn.dirs) x.gate?.spoken(code, Date.now(), turn.spotter?.code, strong);
   }
 
@@ -303,15 +320,16 @@ export default class LiveTranslationEngine {
    * confidence of the detector alone could not (« not French » flickers on quiet French, nothing is said on a short sentence).
    */
   onSpotterText(turn, text, final) {
-    if (this.turnId !== turn.id) return;
+    if (!this.alive(turn)) return;
     const code = turn.spotter?.code;
     if (!code) return;
     const now = Date.now();
     const log = (turn.spotLog ??= []);
-    if (final) log.push({ at: now, text });
-    else turn.spotInterim = { at: now, text };
+    if (final) {
+      log.push({ at: now, text });
+      turn.spotFresh = true; // a new final text: the verdict may be told again (see checkSpotted)
+    } else turn.spotInterim = { at: now, text };
     while (log.length && log[0].at < now - 12000) log.shift();
-    turn.spotCheckAt = now;
     for (const x of turn.dirs) x.gate?.detected(text, final, now);
     this.checkSpotted(turn, now);
   }
@@ -326,15 +344,20 @@ export default class LiveTranslationEngine {
     if (ratio === null) return;
     const verdict = ratio >= 0.5 ? code : ratio <= 0.2 ? null : undefined;
     if (verdict === undefined) return;
-    if (turn.textVerdict !== verdict) {
+    const changed = turn.textVerdict !== verdict;
+    if (changed) {
       turn.textVerdict = verdict;
       this.emit({ type: 'note', text: `langue du son d'après le texte : ${verdict ?? 'autre que ' + code} (le détecteur et la session « ${code} » ${verdict ? 'ont écrit les mêmes mots' : 'ont écrit des mots différents'}, ${Math.round(ratio * 100)} %)` });
     }
+    // The same verdict is told again only on new evidence (a final text of the detector): re-telling it at every event re-stamped an
+    // 8 s old verdict with « now », and the previous speaker's language stayed fresh after the other one had started.
+    if (!changed && !turn.spotFresh) return;
+    turn.spotFresh = false;
     this.onSpokenLanguage(turn, verdict, verdict === null);
   }
 
   onText(turn, d, kind, delta) {
-    if (this.turnId !== turn.id) return;
+    if (!this.alive(turn)) return;
     (d.events ??= []).push(Date.now()); // when this direction last heard / said something (see watchSessions)
     if (d.events.length > 40) d.events.shift();
     // ONE session transcribes the speech and shares it; a service that sends its transcript anyway (Gemini does, from every
@@ -379,7 +402,7 @@ export default class LiveTranslationEngine {
   }
 
   onAudio(turn, d, samples, rate) {
-    if (this.turnId !== turn.id) return;
+    if (!this.alive(turn)) return;
     d.rate = rate;
     d.stats.audio++;
     if (this.profile.usage.receive) this.recordUsage({ [this.profile.usage.receive]: samples.length / rate });
@@ -404,7 +427,6 @@ export default class LiveTranslationEngine {
   }
 
   play(turn, d, samples) {
-    turn.lastReal = d.from;
     if (!d.stream) {
       const stream = new TtsStream();
       stream.sampleRate = d.rate;
@@ -518,6 +540,7 @@ export default class LiveTranslationEngine {
 
   syncState(turn) {
     if (!turn.ended || this.turnId !== turn.id) return;
+    if (turn.closed && this.state === STATE.IDLE) return; // the turn is over: nothing brings it back out of rest
     const next = this.playingCount > 0 ? STATE.SPEAKING : STATE.PROCESSING;
     if (this.state !== next) this.setState(next);
   }
@@ -609,7 +632,8 @@ export default class LiveTranslationEngine {
           this.emit({ type: 'note', text: `micro toujours muet : essai avec la source « ${next} » et renouvellement du service d'arrière-plan` });
           this.emit({ type: 'mic-stuck', attempt: turn.stuck });
         }
-        await this.mic.restart();
+        const limitMs = this.micRestartTimeoutMs ?? MIC_RESTART_TIMEOUT_MS;
+        await this.withTimeout(this.mic.restart(), limitMs, `pas de réponse en ${Math.round(limitMs / 1000)} s`);
         if (this.turnId === turn.id && !turn.ended) this.mic.setSink(onChunk);
         this.emit({ type: 'note', text: 'micro redémarré' });
       } catch (error) {
@@ -618,6 +642,17 @@ export default class LiveTranslationEngine {
       turn.restarting = false;
     }, Math.max(100, Math.min(1000, this.stallMs)));
     turn.stallTimer.unref?.();
+  }
+
+  /** `promise`, or a rejection with `message` after `ms` (the promise itself is left to settle on its own). */
+  withTimeout(promise, ms, message) {
+    let timer;
+    const limit = new Promise((_, reject) => {
+      timer = this.timers.setTimeout(() => reject(new Error(message)), ms);
+      timer?.unref?.();
+    });
+    Promise.resolve(promise).catch(() => {}); // given up on time-out: nobody listens any more
+    return Promise.race([promise, limit]).finally(() => this.timers.clearTimeout(timer));
   }
 
   /** Tap on a zone while listening: stop sending, let the service flush the last words, play them, go idle. */
@@ -637,6 +672,7 @@ export default class LiveTranslationEngine {
       if (this.turnId !== id) return;
       turn.spotter?.abort();
       await Promise.all(turn.dirs.map((d) => d.session.close()));
+      turn.closed = true; // a session that still calls back now (late audio or text) must not open a voice or wake the turn up
       if (this.turnId !== id) return;
       turn.dirs.forEach((d) => this.endBurst(turn, d));
       this.reportStats(turn);
@@ -688,6 +724,7 @@ export default class LiveTranslationEngine {
       this.reportStats(turn);
     }
     this.clearTimers(turn);
+    if (turn) turn.closed = true;
     turn?.spotter?.abort();
     turn?.dirs.forEach((d) => d.session.abort());
     turn?.streams.forEach((stream) => stream.abort());

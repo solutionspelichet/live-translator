@@ -32,7 +32,7 @@ function decodeText(data) {
 }
 
 /**
- * One Gemini Live TRANSLATE session (`gemini-3.5-live-translate-preview`): continuous audio in (16 kHz PCM16, base64),
+ * One Gemini Live TRANSLATE session (`gemini-4-live-translate` by default, or the older `gemini-3.5-live-translate-preview`): continuous audio in (16 kHz PCM16, base64),
  * translated audio + transcripts out, for ONE target language. Same surface as OpenAiLiveSession (the engine holds either).
  *
  * With `echoTargetLanguage: false` (our default) the model stays SILENT when the speech is already in the target language:
@@ -80,7 +80,12 @@ export default class GeminiLiveSession {
 
   /** @param {boolean} [standby]  open the NEXT connection beside the live one (end of a session announced by the service) */
   connect(standby = false) {
-    if (this.dead) return;
+    // A reconnection that was waiting when the turn ended (close / abort) must not open a socket nobody will close.
+    if (this.dead || this.closing) return;
+    if (!standby) {
+      this.timers.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     let ws;
     try {
       ws = new this.WebSocketImpl(`${this.url}?key=${encodeURIComponent(this.apiKey)}`);
@@ -288,6 +293,9 @@ export default class GeminiLiveSession {
     this.renewing = false;
     this.ready = true;
     this.attempts = 0;
+    // A reconnection scheduled before the standby got ready must not replace the connection that just took over.
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.onNote?.('Gemini live : nouvelle connexion prête, bascule sans coupure');
     try {
       old?.close();
@@ -314,7 +322,11 @@ export default class GeminiLiveSession {
     if (this.dead || this.closing) return;
     if (++this.attempts > MAX_ATTEMPTS) return this.fail(new ApiError('Gemini', 0, `connexion perdue (${reason})`));
     this.setStatus(`reconnecting (${reason || 'perdue'})`);
-    this.timers.setTimeout(() => this.connect(), Math.min(5000, 300 * this.attempts));
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = this.timers.setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, Math.min(5000, 300 * this.attempts));
   }
 
   fail(error) {
@@ -356,6 +368,8 @@ export default class GeminiLiveSession {
 
   finishClose() {
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.setStatus('closed');
     try {
       this.next?.close();
@@ -372,6 +386,8 @@ export default class GeminiLiveSession {
     this.closing = true;
     this.pending = [];
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     const ws = this.ws;
     this.ws = null;
     try {

@@ -5,7 +5,8 @@ import Power from '../../modules/dualcast-power';
 import { routeFor } from '../utils/outputRoute';
 import TimeStretcher, { stretchAll } from '../utils/timeStretch';
 import { adaptiveSpeed, catchUpSpeed } from '../utils/voiceSpeed';
-import { boostLoudness, clampPan, pcm16ToFloat, resampleLinear, StreamLoudness } from '../utils/pcm';
+import { boostLoudness, clampPan, pcm16ToFloat, resampleLinear, StreamLoudness, StreamResampler } from '../utils/pcm';
+import BackgroundTimers from './BackgroundTimers';
 import SpeakerPlayer from './SpeakerPlayer';
 
 export const CHANNEL = Object.freeze({ LEFT: -1.0, RIGHT: 1.0 });
@@ -27,6 +28,28 @@ export const CHANNEL = Object.freeze({ LEFT: -1.0, RIGHT: 1.0 });
  *   AudioBufferSourceNode → StereoPannerNode(pan ±1) → GainNode → destination
  * A mono source through a StereoPannerNode at pan=-1 gives L=1.0, R=0.0 (exactly silent).
  */
+// A source node whose `onEnded` never comes (audio engine stalled, route change) must not hold the sentence forever:
+// it is considered over this long after its planned end.
+const END_MARGIN_MS = 2000;
+
+/** Call `fn` once, when `node` ends or at the latest `durationSec` (+ margin) from now. Returns nothing. */
+const onEndOrTimeout = (node, durationSec, fn) => {
+  let done = false;
+  const timer = BackgroundTimers.setTimeout(() => end(true), Math.max(0, durationSec) * 1000 + END_MARGIN_MS);
+  const end = (timedOut) => {
+    if (done) return;
+    done = true;
+    BackgroundTimers.clearTimeout(timer);
+    if (timedOut) {
+      try {
+        node.stop();
+      } catch {}
+    }
+    fn();
+  };
+  node.onEnded = () => end(false);
+};
+
 const concat = (a, b) => {
   if (!b.length) return a;
   const out = new Float32Array(a.length + b.length);
@@ -260,13 +283,15 @@ class AudioRoutingService {
     panner.connect(gain);
     gain.connect(this.ctx.destination);
     return new Promise((resolve) => {
-      node.onEnded = () => {
+      onEndOrTimeout(node, buffer.duration ?? buffer.length / buffer.sampleRate, () => {
         this.active.delete(node);
-        node.disconnect();
-        panner.disconnect();
-        gain.disconnect();
+        try {
+          node.disconnect();
+          panner.disconnect();
+          gain.disconnect();
+        } catch {}
         resolve();
-      };
+      });
       this.active.add(node);
       node.start();
     });
@@ -314,6 +339,7 @@ class AudioRoutingService {
       const loudness = new StreamLoudness(this.voiceVolume); // follows the voice, with a peak ceiling (no saturation)
       let first = true;
       const stretcher = new TimeStretcher(inRate, speed); // faster voice, same pitch (pass-through at 1×)
+      const resampler = new StreamResampler(inRate, rate); // keeps its phase from one piece to the next (no click between pieces)
 
       const settle = () => {
         if (!finished || running > 0) return;
@@ -356,8 +382,9 @@ class AudioRoutingService {
         let voice = joined.length ? stretcher.push(loudness.process(joined)) : new Float32Array(0);
         if (held.length) voice = concat(held, voice);
         if (force) voice = concat(voice, stretcher.flush()); // the end of the sentence: what the stretcher kept back
-        if (!voice.length) return; // the stretcher keeps a few milliseconds back until it has enough audio
-        const samples = resampleLinear(voice, inRate, rate);
+        let samples = voice.length ? resampler.process(voice) : voice;
+        if (force) samples = concat(samples, resampler.flush());
+        if (!samples.length) return; // the stretcher / resampler keep a few milliseconds back until they have enough audio
         const buffer = ctx.createBuffer(1, samples.length, rate);
         buffer.getChannelData(0).set(samples);
         const node = ctx.createBufferSource();
@@ -368,12 +395,14 @@ class AudioRoutingService {
         first = false;
         running++;
         this.active.add(node);
-        node.onEnded = () => {
+        onEndOrTimeout(node, startAt - ctx.currentTime + buffer.duration, () => {
           this.active.delete(node);
-          node.disconnect();
+          try {
+            node.disconnect();
+          } catch {}
           running--;
           settle();
-        };
+        });
         node.start(startAt);
       };
 

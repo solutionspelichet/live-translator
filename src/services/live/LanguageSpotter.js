@@ -40,7 +40,16 @@ export default class LanguageSpotter {
 
   connect() {
     if (this.dead) return;
-    const ws = this.createSocket(this.url, ['token', this.key]);
+    this.retryTimer = null;
+    let ws;
+    try {
+      ws = this.createSocket(this.url, ['token', this.key]);
+    } catch (error) {
+      // The detector is a help: a socket that cannot even be created ends it, the translation goes on without it.
+      this.dead = true;
+      this.onNote?.(`détection de la langue sur le son indisponible (${String(error?.message ?? error).replace(this.key ?? '', '…').slice(0, 120)})`);
+      return;
+    }
     this.ws = ws;
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
@@ -63,7 +72,8 @@ export default class LanguageSpotter {
         this.onNote?.(`détection de la langue sur le son arrêtée (${e?.code ?? '?'} ${e?.reason ?? ''})`.trim());
         return;
       }
-      this.timers.setTimeout(() => this.connect(), 500 * this.failures);
+      this.timers.clearTimeout(this.retryTimer);
+      this.retryTimer = this.timers.setTimeout(() => this.connect(), 500 * this.failures);
     };
   }
 
@@ -84,20 +94,20 @@ export default class LanguageSpotter {
     } catch {}
   }
 
-  say(verdict) {
+  /**
+   * Tells the verdict ONCE per message. A new verdict is journalled; the same one is told again only when `refresh` (the gate needs the
+   * repetition to keep it fresh while the speech goes on), or for « not the spotted language » (the streak lasts while it goes on).
+   */
+  say(verdict, { strong = false, refresh = false } = {}) {
     if (verdict === this.verdict) {
-      // « not the spotted language » said again at the next utterance: the gate needs the repetition (the streak lasts while it goes on)
-      if (verdict === null) {
-        try {
-          this.onLanguage(null);
-        } catch {}
-      }
-      return;
+      if (verdict !== null && !refresh) return;
+    } else {
+      this.verdict = verdict;
+      this.onNote?.(`langue du son : ${verdict ?? 'autre que ' + this.code} (détection Deepgram)`);
     }
-    this.verdict = verdict;
-    this.onNote?.(`langue du son : ${verdict ?? 'autre que ' + this.code} (détection Deepgram)`);
     try {
-      this.onLanguage(verdict);
+      if (strong) this.onLanguage(verdict, true);
+      else this.onLanguage(verdict);
     } catch {}
   }
 
@@ -126,18 +136,14 @@ export default class LanguageSpotter {
       // Words came out but none is sure: the sound is not the spotted language (English heard through the French model). Said again at every
       // message, as « strong »: the gate must not forget it after a few seconds while the speech goes on.
       this.confidentSince = false;
-      this.say(null);
-      try {
-        this.onLanguage(null, true);
-      } catch {}
+      this.say(null, { strong: true });
       return;
     }
     if (confidentSpeech(msg)) {
       this.confidentSince = true;
       this.timers.clearTimeout(this.silenceTimer);
-      this.say(this.code);
-      // keep the verdict fresh while the speech goes on (the gate forgets it after a few seconds)
-      this.onLanguage(this.code);
+      // refresh: keep the verdict fresh while the speech goes on (the gate forgets it after a few seconds)
+      this.say(this.code, { refresh: true });
     }
   }
 
@@ -153,6 +159,7 @@ export default class LanguageSpotter {
   abort() {
     this.dead = true;
     this.timers.clearTimeout(this.silenceTimer);
+    this.timers.clearTimeout(this.retryTimer);
     const ws = this.ws;
     this.ws = null;
     try {
