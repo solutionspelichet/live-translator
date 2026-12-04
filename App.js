@@ -2,7 +2,7 @@ import { useKeepAwake } from 'expo-keep-awake';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import * as Haptics from 'expo-haptics';
-import { Alert, AppState, Platform, Pressable, ScrollView, Share, StyleSheet, useColorScheme, View } from 'react-native';
+import { Alert, AppState, Linking, Platform, Pressable, ScrollView, Share, StyleSheet, useColorScheme, View } from 'react-native';
 
 import HistoryScreen from './src/components/HistoryScreen';
 import MeetingsScreen from './src/components/MeetingsScreen';
@@ -29,7 +29,7 @@ import createEngine from './src/services/createEngine';
 import { AUTO, STATE } from './src/services/TranslationEngine';
 import { formatClock } from './src/utils/diarize';
 import { nextHistoryId, parseHistory } from './src/utils/history';
-import { describeError } from './src/utils/http';
+import { billingUrl, describeError } from './src/utils/http';
 import MicIdleController from './src/utils/micIdle';
 import { deepgramSeconds } from './src/utils/usage';
 import { useFonts } from 'expo-font';
@@ -243,7 +243,12 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
         EventLog.add(ev.text);
       } else if (ev.type === 'error') {
         EventLog.add(`ERREUR: ${String(ev.error?.message ?? ev.error)}`);
-        Alert.alert(t('Erreur'), describeError(ev.error));
+        const topUp = billingUrl(ev.error);
+        Alert.alert(
+          t('Erreur'),
+          describeError(ev.error),
+          topUp ? [{ text: t('Recharger mon compte'), onPress: () => Linking.openURL(topUp).catch(() => {}) }, { text: 'OK' }] : undefined,
+        );
       }
     });
     return () => {

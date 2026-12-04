@@ -47,13 +47,35 @@ export async function fetchWithRetry(service, request, { retries = 2, baseDelayM
   throw last;
 }
 
+const BILLING_URLS = Object.freeze({
+  Gemini: 'https://aistudio.google.com/apikey',
+  OpenAI: 'https://platform.openai.com/settings/organization/billing/overview',
+  ElevenLabs: 'https://elevenlabs.io/app/subscription',
+  Deepgram: 'https://console.deepgram.com',
+  DeepL: 'https://www.deepl.com/your-account/subscription',
+  Mistral: 'https://console.mistral.ai/billing',
+  OpenRouter: 'https://openrouter.ai/credits',
+  Doubao: 'https://console.byteplus.com',
+});
+
+/** Where to top up when the error is « no credit / quota used up » (else null): shown as a button in the alert. */
+export function billingUrl(error) {
+  if (!(error instanceof ApiError)) return null;
+  if (!(error.status === 402 || error.status === 456 || /quota/i.test(error.detail ?? ''))) return null;
+  return BILLING_URLS[error.service] ?? null;
+}
+
 /** Human-readable (French) explanation of an error, for the alert shown to the user. */
 export function describeError(error) {
   if (!(error instanceof ApiError)) return String(error?.message ?? error);
   const { service, status, detail } = error;
   if (status === 0) return t('Pas de connexion à {service}. Vérifiez internet (Wi-Fi / données mobiles) puis réessayez.', { service });
   if (/quota/i.test(detail) || status === 456) return t('Quota {service} épuisé : rechargez le compte ou changez de clé dans les réglages.', { service });
-  if (status === 402) return t('Crédit {service} insuffisant : rechargez votre compte.', { service });
+  if (status === 402) {
+    const base = t('Crédit {service} insuffisant : rechargez votre compte.', { service });
+    const why = String(detail ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
+    return why ? `${base}\n\n${t('Réponse du service :')} ${why}` : base;
+  }
   if (status === 404 && service === 'OpenRouter') return t('Modèle OpenRouter introuvable : choisissez-en un autre dans la liste.');
   if ((status === 401 || status === 403) && service === 'Doubao') return t('Doubao refuse la connexion ({status}) : clé invalide, quota épuisé ou trop de sessions ouvertes. Vérifiez la clé et le quota dans la console BytePlus, attendez une minute puis réessayez.', { status });
   if (status === 401 || status === 403) return t('Clé {service} refusée (invalide, expirée ou sans les droits nécessaires). Vérifiez-la dans les réglages.', { service });
