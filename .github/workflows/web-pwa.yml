@@ -2,34 +2,40 @@ name: Build web app (PWA)
 
 # Lancer à la main : onglet Actions → "Build web app (PWA)" → Run workflow.
 # La version web (installable sur iPhone : Safari → Partager → « Sur l'écran d'accueil ») est publiée :
-#   1. en version GitHub « latest-web » (un zip à héberger où vous voulez : Netlify, Cloudflare Pages, votre serveur…) ;
+#   1. en version GitHub « latest-web », mise à jour sur place (un zip à héberger où vous voulez : Netlify, Cloudflare Pages, votre serveur…) ;
 #   2. sur GitHub Pages si Pages est activé (Settings → Pages → Source : « GitHub Actions ») :
 #        https://<propriétaire>.github.io/<dépôt>/
 # Aucun secret n'est injecté : les clés API se saisissent dans l'application, elles restent dans le navigateur de l'appareil.
 on:
   workflow_dispatch:
 
+# Least privilege: read-only by default; each job below asks only for what it needs.
 permissions:
-  contents: write # la version « latest-web »
-  pages: write # le déploiement GitHub Pages
-  id-token: write
+  contents: read
 
 concurrency:
   group: web-pwa
-  cancel-in-progress: true
+  cancel-in-progress: false # never cancel a run while it is publishing
+
+env:
+  EXPO_PUBLIC_BUILD_ID: ${{ github.run_number }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
       - run: npm ci
-      - run: node --test tests/*.test.js
+      - run: npm test
 
       # Two builds: the site at the root (the zip, for a custom host) and the site under /<repo>/ (GitHub Pages).
       - name: Build for a host that serves the site at its root
@@ -46,36 +52,60 @@ jobs:
       - name: Zip for any static host
         run: |
           cd dist-root && zip -r ../DualCast-Web.zip . && cd ..
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dualcast-web
           path: DualCast-Web.zip
           retention-days: 7
+          if-no-files-found: error
 
-      - name: Publish the zip as the "latest-web" GitHub release
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release delete latest-web --yes --cleanup-tag || true
-          gh release create latest-web DualCast-Web.zip \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "DualCast Translate — version web (PWA)" \
-            --notes "Build #${{ github.run_number }} — commit ${GITHUB_SHA::7}. Décompressez DualCast-Web.zip et hébergez le dossier (Netlify Drop, Cloudflare Pages, GitHub Pages…). Le site doit être servi en HTTPS."
-
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3.0.1
         continue-on-error: true
         with:
           path: dist-pages
 
+  publish-release:
+    # Separate job: the write token never sits next to npm code (no checkout here, only the built zip).
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # the "latest-web" release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dualcast-web
+          path: out
+
+      - name: Update the "latest-web" GitHub release in place (fixed download link)
+        run: |
+          notes="Build #${GITHUB_RUN_NUMBER} — commit ${GITHUB_SHA::7}. Décompressez DualCast-Web.zip et hébergez le dossier (Netlify Drop, Cloudflare Pages, GitHub Pages…). Le site doit être servi en HTTPS."
+          if gh release view latest-web >/dev/null 2>&1; then
+            gh release upload latest-web out/DualCast-Web.zip --clobber
+            gh api -X PATCH "repos/${GH_REPO}/git/refs/tags/latest-web" -f sha="$GITHUB_SHA" -F force=true >/dev/null \
+              || echo "::warning::latest-web: zip updated, but the tag could not be moved to ${GITHUB_SHA::7}"
+            gh release edit latest-web --prerelease --title "DualCast Translate — version web (PWA)" --notes "$notes"
+          else
+            gh release create latest-web out/DualCast-Web.zip \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "DualCast Translate — version web (PWA)" \
+              --notes "$notes"
+          fi
+
   deploy-pages:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      pages: write # the GitHub Pages deployment
+      id-token: write
     continue-on-error: true # Pages may not be enabled for the repository: the zip release above is enough
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4.0.5

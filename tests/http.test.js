@@ -188,3 +188,16 @@ test('fetchWithRetry waits as long as a 429 asks (Retry-After)', async () => {
   assert.equal(r.status, 200);
   assert.deepEqual(waits, [2000]);
 });
+
+test('billingUrl: a top-up link for credit / quota errors, nothing otherwise', async () => {
+  const { billingUrl, ApiError } = await import('../src/utils/http.js');
+  assert.match(billingUrl(new ApiError('Gemini', 402, 'x')), /aistudio\.google\.com/);
+  assert.match(billingUrl(new ApiError('ElevenLabs', 200, 'quota exceeded')), /elevenlabs\.io/);
+  assert.equal(billingUrl(new ApiError('Gemini', 500, 'boom')), null);
+  assert.equal(billingUrl(new Error('x')), null);
+});
+
+test('describeError 402 shows what the service answered', async () => {
+  const { describeError, ApiError } = await import('../src/utils/http.js');
+  assert.match(describeError(new ApiError('Gemini', 402, 'RESOURCE_EXHAUSTED: rate limit')), /RESOURCE_EXHAUSTED/);
+});

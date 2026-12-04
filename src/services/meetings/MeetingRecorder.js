@@ -2,6 +2,7 @@ import { Directory, File, FileMode, Paths } from 'expo-file-system';
 
 import { appendSegments, groupWords, placeSegments } from '../../utils/diarize';
 import { deepgramLanguageFor, MULTI, newMeetingId } from '../../utils/meeting';
+import { micProblem } from '../../utils/micHealth';
 import { pcmSeconds, wavHeader } from '../../utils/wav';
 import BackgroundService from '../BackgroundService';
 import BackgroundTimers from '../BackgroundTimers';
@@ -10,6 +11,10 @@ import DeepgramSession from '../stt/DeepgramSession';
 
 const USAGE_EVERY_MS = 5000;
 const LIVE_MODEL = 'nova-3'; // the live view of a meeting uses Nova-3 (speakers, several languages)
+const MIC_CHECK_MS = 1000;
+const MIC_STALL_MS = 3000; // no chunk for this long while recording: the capture was silenced (screen off, power saving)
+const MIC_RESTART_EVERY_MS = 10000; // at most one restart attempt this often
+const MAX_NOTES = 20;
 
 /**
  * Records a meeting: the microphone goes (1) to a WAV file on the phone — the reference for the accurate second
@@ -22,15 +27,21 @@ const LIVE_MODEL = 'nova-3'; // the live view of a meeting uses Nova-3 (speakers
 export default class MeetingRecorder {
   /**
    * @param {{language: string, title: string, settings: object,
-   *          onUpdate: (state) => void, onUsage: (delta) => void}} opts
+   *          onUpdate: (state) => void, onUsage: (delta) => void, onNote?: (text: string) => void}} opts
    */
-  constructor({ language, title, settings, onUpdate, onUsage }) {
+  constructor({ language, title, settings, onUpdate, onUsage, onNote }) {
     this.id = newMeetingId();
     this.language = language;
     this.title = title;
     this.settings = settings;
     this.onUpdate = onUpdate;
     this.onUsage = onUsage;
+    this.onNote = onNote;
+    this.notes = []; // journal of what happened to the capture (last MAX_NOTES), also in state()
+    this.micTimer = null;
+    this.micRestarting = false;
+    this.lastMicRestartAt = 0;
+    this.micRestart = null; // promise of a restart in progress (stop() waits for it)
     this.mic = new MicrophoneStreamer();
     this.session = null;
     this.segments = [];
@@ -59,6 +70,7 @@ export default class MeetingRecorder {
       liveStatus: this.session?.status ?? '—',
       liveError: this.liveError,
       writeError: this.writeFailed,
+      notes: this.notes,
     };
   }
 
@@ -83,6 +95,39 @@ export default class MeetingRecorder {
     this.running = true;
     this.mic.setSink((chunk) => this.onChunk(chunk));
     this.usageTimer = BackgroundTimers.setInterval(() => this.flushUsage(), USAGE_EVERY_MS);
+    this.micTimer = BackgroundTimers.setInterval(() => this.checkMic(), MIC_CHECK_MS);
+  }
+
+  note(text) {
+    this.notes = [...this.notes, { at: Date.now(), text }].slice(-MAX_NOTES);
+    try {
+      this.onNote?.(text);
+    } catch {}
+  }
+
+  /**
+   * Android can silence a background app's microphone (screen off, power saving) without any error: the WAV file then
+   * stops growing. Like the translator (TranslationEngine.armStallMonitor), restart the capture when it went quiet.
+   */
+  async checkMic() {
+    if (!this.running || this.micRestarting) return;
+    const now = Date.now();
+    const problem = micProblem(this.mic.stats, now, { stallMs: MIC_STALL_MS });
+    if (!problem || now - this.lastMicRestartAt < MIC_RESTART_EVERY_MS) return;
+    this.lastMicRestartAt = now;
+    this.micRestarting = true;
+    this.note(`${problem} → redémarrage`);
+    try {
+      this.micRestart = this.mic.restart();
+      await this.micRestart;
+      if (this.running) this.mic.setSink((chunk) => this.onChunk(chunk)); // close() inside restart() dropped the sink
+      this.note('micro redémarré');
+    } catch (error) {
+      this.note(`redémarrage du micro impossible : ${error?.message ?? error}`);
+    }
+    this.micRestarting = false;
+    this.micRestart = null;
+    this.emit();
   }
 
   onChunk({ pcm16, sampleRate, level }) {
@@ -113,8 +158,10 @@ export default class MeetingRecorder {
         languageCode: deepgramLanguageFor(this.language, LIVE_MODEL),
         diarize: true,
         endpointingMs: 500,
-        onInterim: (text) => {
-          this.interim = text;
+        // Only the words not validated yet: the validated ones are already in `segments` (and the whole transcript since the
+        // start would be rebuilt several times per second in a 2 h meeting).
+        onInterim: (_text, partial) => {
+          this.interim = partial ?? '';
         },
         onFinal: (text, _confidence, words) => this.onFinal(text, words),
         onError: (error) => {
@@ -149,7 +196,9 @@ export default class MeetingRecorder {
   async stop() {
     this.running = false;
     BackgroundTimers.clearInterval(this.usageTimer);
+    BackgroundTimers.clearInterval(this.micTimer);
     this.mic.setSink(null);
+    await this.micRestart?.catch(() => {}); // a restart in progress would reopen the mic after this close
     await this.mic.close();
     this.flushUsage();
     if (this.session) {
@@ -186,9 +235,11 @@ export default class MeetingRecorder {
   async discard() {
     this.running = false;
     BackgroundTimers.clearInterval(this.usageTimer);
+    BackgroundTimers.clearInterval(this.micTimer);
     this.mic.setSink(null);
     this.session?.abort();
     this.session = null;
+    await this.micRestart?.catch(() => {});
     await this.mic.close();
     try {
       this.handle?.close();

@@ -9,7 +9,10 @@
 
 const ALLOWED_HOSTS = ['api.deepl.com', 'api-free.deepl.com', 'voice.ap-southeast-1.bytepluses.com', 'openspeech.bytedance.com'];
 // Set your own page here (recommended), e.g. ['https://your-name.github.io']. Empty list = any origin.
+// When the list is set, a request WITHOUT an Origin header (curl, a script, another server) is refused too.
 const ALLOWED_ORIGINS = [];
+// Neutral sub-protocol the app offers next to the header-carrying one (see src/utils/webProxy.js): it is the one echoed back.
+const RELAY_PROTOCOL = 'dualcast';
 
 const cors = (origin) => ({
   'Access-Control-Allow-Origin': origin || '*',
@@ -40,16 +43,17 @@ function target(request) {
   } catch {
     return null;
   }
+  if (url.protocol !== 'https:' && url.protocol !== 'wss:') return null; // never in clear text: the keys travel in the request
   return ALLOWED_HOSTS.includes(url.host) ? url : null;
 }
 
-const originOk = (origin) => !ALLOWED_ORIGINS.length || ALLOWED_ORIGINS.includes(origin);
+const originOk = (origin) => !ALLOWED_ORIGINS.length || (Boolean(origin) && ALLOWED_ORIGINS.includes(origin));
 
 export default {
   async fetch(request) {
     const origin = request.headers.get('Origin') || '';
     const path = new URL(request.url).pathname;
-    if (!originOk(origin) && origin) return new Response('origin not allowed', { status: 403 });
+    if (!originOk(origin)) return new Response('origin not allowed', { status: 403 });
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors(origin) });
 
     const url = target(request);
@@ -88,8 +92,9 @@ export default {
       upstreamSocket.addEventListener('close', (e) => closeBoth(e.code, e.reason));
       server.addEventListener('error', () => closeBoth(1011, 'error'));
       upstreamSocket.addEventListener('error', () => closeBoth(1011, 'error'));
-      // Echo one of the offered sub-protocols (a browser closes the socket otherwise); never the one that carries the headers' content.
-      const echoed = protocols.find((p) => !p.startsWith('dc-h.'));
+      // Echo one of the offered sub-protocols (a browser closes the socket otherwise): the neutral « dualcast » when offered, never the one
+      // that carries the headers' content.
+      const echoed = protocols.includes(RELAY_PROTOCOL) ? RELAY_PROTOCOL : protocols.find((p) => !p.startsWith('dc-h.'));
       return new Response(null, { status: 101, webSocket: client, headers: echoed ? { 'Sec-WebSocket-Protocol': echoed } : {} });
     }
 

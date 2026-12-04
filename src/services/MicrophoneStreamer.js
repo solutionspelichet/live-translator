@@ -82,8 +82,13 @@ export default class MicrophoneStreamer {
 
     if (Platform.OS === 'android' && Power.available) {
       const { source, deviceId, agc } = this.config;
-      const native = Power.startCapture({ source, deviceId, agc, ns: false }, (base64) =>
-        this.handleSamples(pcm16Base64ToFloat(base64), TARGET_RATE),
+      const native = Power.startCapture(
+        { source, deviceId, agc, ns: false },
+        (base64) => this.handleSamples(pcm16Base64ToFloat(base64), TARGET_RATE),
+        // The capture thread stopped by itself: recorded for the diagnostics; the stall monitors (micHealth) restart the mic.
+        (code) => {
+          this.stats.lastError = `capture native arrêtée (erreur de lecture ${code})`;
+        },
       );
       if (native.ok) {
         this.stopNative = native.stop;

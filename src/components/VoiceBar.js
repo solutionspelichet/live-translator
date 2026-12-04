@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import { Animated, Easing, Platform, Pressable, StyleSheet, View } from 'react-native';
 
 import { Plain, Text } from '../i18n/Text';
+import { t } from '../i18n';
 import { formatLatency, serviceName, statusTone } from '../utils/voiceUi';
 import { palette, themedStyles } from '../theme';
 import Icon from './Icon';
@@ -17,7 +18,7 @@ export function TelemetryBar({ strategy, state, latencyMs, right }) {
         <View style={[styles.dot, { backgroundColor: dot }]} />
         <Plain style={styles.pillText}>{serviceName(strategy)}</Plain>
       </View>
-      <View style={styles.latency} accessibilityLabel="Délai de la dernière phrase">
+      <View style={styles.latency} accessibilityLabel={t('Délai de la dernière phrase')}>
         <Icon name="bolt" size={14} color={c.accent} stroke={2} />
         <Plain style={styles.mono}>{formatLatency(latencyMs)}</Plain>
       </View>
@@ -41,7 +42,7 @@ export function ListenHub({ live, busy, onPress }) {
   }, [live, pulse]);
   const ring = { opacity: pulse.interpolate({ inputRange: [0, 1], outputRange: [0.55, 0] }), transform: [{ scale: pulse.interpolate({ inputRange: [0, 1], outputRange: [1, 1.9] }) }] };
   return (
-    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel="Démarrer ou arrêter l'écoute mains libres" style={styles.hubWrap} hitSlop={8}>
+    <Pressable onPress={onPress} accessibilityRole="button" accessibilityLabel={t("Démarrer ou arrêter l'écoute mains libres")} style={styles.hubWrap} hitSlop={8}>
       {live && <Animated.View style={[styles.ring, { backgroundColor: c.accent }, ring]} />}
       <View style={[styles.hub, live && styles.hubLive, busy && !live && styles.hubBusy]}>
         <Icon name={live ? 'wave' : 'mic'} size={28} color={c.onAccent} stroke={2} />

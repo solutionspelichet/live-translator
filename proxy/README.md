@@ -12,12 +12,14 @@ Cette petite passerelle, que vous installez sur **votre propre compte Cloudflare
 1. Créez un compte sur https://dash.cloudflare.com (gratuit).
 2. **Workers & Pages → Create → Create Worker**, donnez-lui un nom (par exemple `dualcast-relay`), puis **Deploy**.
 3. **Edit code** : remplacez tout le contenu par celui de `proxy/worker.js`, puis **Deploy**.
-4. Recommandé : dans le code, mettez l'adresse de votre page dans `ALLOWED_ORIGINS` (par exemple `['https://votre-nom.github.io']`) pour que personne d'autre ne puisse utiliser votre passerelle.
-5. Copiez l'adresse du Worker (`https://dualcast-relay.votre-compte.workers.dev`) dans l'application : **Réglages → Clés API → Passerelle web**.
+4. Recommandé : dans le code, mettez l'adresse de votre page dans `ALLOWED_ORIGINS` (par exemple `['https://votre-nom.github.io']`) pour que personne d'autre ne puisse utiliser votre passerelle. Dès que cette liste est remplie, les requêtes sans en-tête `Origin` (curl, scripts, autres serveurs) sont refusées elles aussi.
+5. Copiez l'adresse du Worker (`https://dualcast-relay.votre-compte.workers.dev`) dans l'application : **Réglages → Clés API → Passerelle web**. L'adresse doit commencer par `https://` : une autre adresse est ignorée.
 
 ## Sécurité
 
-- Seuls les hôtes de la liste `ALLOWED_HOSTS` sont joignables : ce n'est pas un proxy ouvert.
+- Seuls les hôtes de la liste `ALLOWED_HOSTS` sont joignables, et seulement en `https://` / `wss://` : ce n'est pas un proxy ouvert.
+- Avec `ALLOWED_ORIGINS` rempli, seule votre page peut l'utiliser (une requête sans `Origin` est refusée). Liste vide = toute origine, y compris les requêtes sans `Origin`.
+- Pour Doubao, l'application envoie deux sous-protocoles WebSocket : `dc-h.…` (les en-têtes à transmettre, jamais renvoyé au navigateur) et `dualcast`, que la passerelle renvoie pour que le navigateur accepte la connexion.
 - Les clés (DeepL, BytePlus) **traversent** votre passerelle pour arriver au service ; elles ne sont ni enregistrées ni journalisées par ce code.
 - Vous seul contrôlez ce Worker : vous pouvez le supprimer à tout moment.
 

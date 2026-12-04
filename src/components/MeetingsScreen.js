@@ -3,7 +3,8 @@ import { Alert, FlatList, Pressable, SafeAreaView, ScrollView, StyleSheet, View 
 
 import { LANGUAGES } from '../config/languages';
 import MeetingStore from '../services/MeetingStore';
-import MeetingRecorder from '../services/meetings/MeetingRecorder';
+import EventLog from '../services/EventLog';
+import ActiveMeeting from '../services/meetings/ActiveMeeting';
 import UsageTracker from '../services/UsageTracker';
 import { formatClock, speakerName } from '../utils/diarize';
 import { describeError } from '../utils/http';
@@ -23,7 +24,8 @@ const langName = (code) => (code === MULTI ? t('Plusieurs langues') : LANGUAGES[
  * view, and the detail of a saved meeting (see MeetingDetail).
  */
 export default function MeetingsScreen({ settings, onSettingsChange, onClose }) {
-  const [view, setView] = useState('list'); // list | new | record | detail
+  // A recording outlives this screen (see ActiveMeeting): coming back to the tab shows it again, with its Stop / Save buttons.
+  const [view, setView] = useState(ActiveMeeting.active ? 'record' : 'list'); // list | new | record | detail
   const [meetings, setMeetings] = useState([]);
   const [current, setCurrent] = useState(null);
 
@@ -62,19 +64,14 @@ export default function MeetingsScreen({ settings, onSettingsChange, onClose }) 
       <NewMeeting
         settings={settings}
         onCancel={() => setView('list')}
-        onStarted={(recorder) => {
-          setCurrent(recorder);
-          setView('record');
-        }}
+        onStarted={() => setView('record')}
       />
     );
   }
-  if (view === 'record' && current) {
+  if (view === 'record' && ActiveMeeting.active) {
     return (
       <Recording
-        recorder={current}
-        onSaved={async (meeting) => {
-          await MeetingStore.save(meeting);
+        onSaved={(meeting) => {
           refresh();
           setCurrent(meeting);
           setView('detail');
@@ -132,18 +129,10 @@ function NewMeeting({ settings, onCancel, onStarted }) {
 
   const start = async () => {
     setStarting(true);
-    const recorder = new MeetingRecorder({
-      language,
-      title: title.trim() || defaultTitle(),
-      settings,
-      onUpdate: () => {},
-      onUsage: (delta) => UsageTracker.add(delta),
-    });
     try {
-      await recorder.start();
-      onStarted(recorder);
+      await ActiveMeeting.start({ language, title: title.trim() || defaultTitle(), settings, onUsage: (delta) => UsageTracker.add(delta), onNote: (text) => EventLog.add(`réunion : ${text}`) });
+      onStarted();
     } catch (error) {
-      await recorder.discard();
       setStarting(false);
       Alert.alert(t('Enregistrement impossible'), describeError(error));
     }
@@ -186,24 +175,25 @@ function NewMeeting({ settings, onCancel, onStarted }) {
   );
 }
 
-function Recording({ recorder, onSaved, onDiscarded }) {
-  const [state, setState] = useState(recorder.state());
+function Recording({ onSaved, onDiscarded }) {
+  const recorder = ActiveMeeting.recorder;
+  const [state, setState] = useState(() => ActiveMeeting.state());
   const [saving, setSaving] = useState(false);
   const scroll = useRef(null);
 
   useEffect(() => {
-    recorder.onUpdate = setState;
-    const t = setInterval(() => setState(recorder.state()), 1000); // keeps the clock running through silences
+    const off = ActiveMeeting.subscribe((next) => next && setState(next));
+    const t = setInterval(() => ActiveMeeting.active && setState(ActiveMeeting.state()), 1000); // keeps the clock running through silences
     return () => {
       clearInterval(t);
-      recorder.onUpdate = null;
+      off();
     };
-  }, [recorder]);
+  }, []);
 
   const stop = async () => {
     setSaving(true);
     try {
-      onSaved(await recorder.stop());
+      onSaved(await ActiveMeeting.stop());
     } catch (error) {
       setSaving(false);
       Alert.alert(t('Erreur'), describeError(error));
@@ -213,7 +203,7 @@ function Recording({ recorder, onSaved, onDiscarded }) {
   const cancel = () =>
     Alert.alert(t('Abandonner cet enregistrement ?'), t('Tout ce qui a été enregistré sera effacé.'), [
       { text: t('Continuer'), style: 'cancel' },
-      { text: t('Abandonner'), style: 'destructive', onPress: async () => { await recorder.discard(); onDiscarded(); } },
+      { text: t('Abandonner'), style: 'destructive', onPress: async () => { await ActiveMeeting.discard(); onDiscarded(); } },
     ]);
 
   const recent = state.segments.slice(-14);
@@ -221,7 +211,7 @@ function Recording({ recorder, onSaved, onDiscarded }) {
     <SafeAreaView style={styles.root}>
       <View style={styles.header}>
         <Text style={styles.title} numberOfLines={1}>
-          {recorder.title}
+          {recorder?.title ?? ''}
         </Text>
         <Pressable onPress={cancel} hitSlop={12} accessibilityRole="button" disabled={saving}>
           <Text style={styles.danger}>Abandonner</Text>

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useState } from 'react';
-import { Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, View } from 'react-native';
+import { Alert, Platform, Pressable, SafeAreaView, ScrollView, StyleSheet, View } from 'react-native';
 
-import { currentValues, env, requiredFields, saveKeys, SETUP_FIELDS } from '../config/env';
+import { currentValues, env, isValidWebProxy, requiredFields, saveKeys, SETUP_FIELDS } from '../config/env';
 import { getLanguage, LANGUAGES, LIVE_OUTPUT_LANGUAGES } from '../config/languages';
 import { saveSettings } from '../config/settings';
 import { MIC_SOURCES, pickLanguage, rememberPair, SPEEDS, STRATEGIES, VOICE_VOLUME_CHOICES } from '../config/settingsModel';
@@ -9,6 +9,7 @@ import audio from '../services/AudioRoutingService';
 import Power from '../../modules/dualcast-power';
 import { doubaoCode, doubaoPairProblem } from '../utils/doubao';
 import { defaultDoubaoVoice, doubaoVoicesFor } from '../utils/doubaoVoices';
+import { GEMINI_VOICES } from '../utils/geminiVoices';
 import { OUTPUT_MODES } from '../utils/outputRoute';
 import { listVoiceCandidates, mistralVoiceLanguage } from '../utils/mistral';
 import { checkMistral } from '../utils/mistralCheck';
@@ -38,6 +39,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const [micGain, setMicGain] = useState(settings.micGain);
   const [voiceVolume, setVoiceVolume] = useState(settings.voiceVolume);
   const [voiceSpeed, setVoiceSpeed] = useState(settings.voiceSpeed ?? 1);
+  const [voiceCatchUp, setVoiceCatchUp] = useState(settings.voiceCatchUp !== false);
   const [input, setInput] = useState(settings.input);
   const [micSource, setMicSource] = useState(settings.micSource);
   const [micAgc, setMicAgc] = useState(settings.micAgc);
@@ -47,12 +49,22 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const [doubaoVoiceKind, setDoubaoVoiceKind] = useState(settings.doubaoVoiceKind);
   const [doubaoVoices, setDoubaoVoices] = useState(settings.doubaoVoices ?? {});
   const [mistralVoices, setMistralVoices] = useState(settings.mistralVoices ?? {});
+  const [geminiVoice, setGeminiVoice] = useState(settings.geminiVoice ?? '');
+  const [geminiModel, setGeminiModel] = useState(settings.geminiModel === 'old' ? 'old' : 'new');
   const [mistralVoiceList, setMistralVoiceList] = useState({}); // language → voices of the Mistral account
   const [uiLang, setUiLang] = useState(settings.uiLang ?? defaultLocale());
   const web = Platform.OS === 'web'; // the browser version: no microphone source / Bluetooth choice, no split output, no background service
   const live = strategy !== 'classic'; // one live-translation service (OpenAI or Gemini) instead of the Deepgram → DeepL → ElevenLabs chain
   const LIVE_FIELDS = { openai: ['EXPO_PUBLIC_OPENAI_API_KEY'], gemini: ['EXPO_PUBLIC_GEMINI_API_KEY'], mistral: ['EXPO_PUBLIC_MISTRAL_API_KEY'], doubao: ['EXPO_PUBLIC_BYTEPLUS_API_KEY', 'EXPO_PUBLIC_DOUBAO_SPEAKER_ID'] };
   const OTHER_LIVE_FIELDS = Object.values(LIVE_FIELDS).flat();
+  // The keys of the chosen mode first; every other key (used by options: DeepL / ElevenLabs for Mistral live, OpenRouter for the minutes,
+  // DeepL for the camera, Deepgram for the meetings…) in a folded « Clés facultatives » group, so it can always be entered.
+  const isProxy = (name) => name === 'EXPO_PUBLIC_WEB_PROXY_URL';
+  const mainField = (f) => isProxy(f.name) || (live ? LIVE_FIELDS[strategy].includes(f.name) : !OTHER_LIVE_FIELDS.includes(f.name));
+  const shownFields = SETUP_FIELDS.filter((f) => !isProxy(f.name) || web); // the relay is for the browser version only
+  const mainFields = shownFields.filter(mainField);
+  const extraFields = shownFields.filter((f) => !mainField(f));
+  const [showExtraKeys, setShowExtraKeys] = useState(false);
   const [streamVoice, setStreamVoice] = useState(settings.streamVoice);
   const [speed, setSpeed] = useState(settings.speed);
   const [voiceBySpeaker, setVoiceBySpeaker] = useState(settings.voiceBySpeaker);
@@ -93,6 +105,26 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const [openSection, setOpenSection] = useState({ translation: true, keys: !requiredFields(settings.strategy).every((name) => currentValues()[name]?.trim()) });
   const toggle = (key) => setOpenSection((o) => ({ ...o, [key]: !o[key] }));
 
+  const keyField = (f) => (
+    <Fragment key={f.name}>
+      <Text style={styles.label}>{f.label}</Text>
+      <TextInput
+        style={styles.input}
+        value={values[f.name] ?? ''}
+        onChangeText={(text) => setValues((v) => ({ ...v, [f.name]: text }))}
+        autoCapitalize="none"
+        autoCorrect={false}
+        secureTextEntry={f.secret}
+        accessibilityLabel={t(f.label)}
+        placeholderTextColor={palette().placeholder}
+        placeholder={KEY_PLACEHOLDERS[f.name] ?? (f.optional ? 'laisser vide si inutilisé' : f.secret ? '••••••••' : 'ex. 21m00Tcm4TlvDq8ikWAM')}
+      />
+      {isProxy(f.name) && !!values[f.name]?.trim() && !isValidWebProxy(values[f.name]) && (
+        <Text style={styles.bad}>L'adresse de la passerelle doit commencer par https:// : sinon elle est ignorée.</Text>
+      )}
+    </Fragment>
+  );
+
   return (
     <SafeAreaView style={styles.root}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
@@ -120,7 +152,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
               key={key}
               label={st.label}
               on={strategy === key}
-              onPress={() => st.available !== false && setStrategy(key)}
+              onPress={() => setStrategy(key)}
             />
           ))}
         </View>
@@ -131,7 +163,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           : strategy === 'doubao'
             ? ' Doubao (BytePlus Seed LiveInterpret 2.0) traduit directement la parole en parole avec une voix clonée que vous avez enrôlée dans la console BytePlus (identifiant « speaker_id »). Une des deux langues doit être le chinois ou l\'anglais ; seuls chinois ↔ français et chinois → anglais sont éprouvés. Chaque session entend une seule langue : en mains libres, deux sessions tournent (une par sens). Prix non publié : renseignez-le dans l\'écran Consommation. Fonction nouvelle : renvoyez-moi le journal si quelque chose cloche.'
           : strategy === 'gemini'
-            ? ' Gemini traduit directement la parole en parole (modèle gemini-3.5-live-translate-preview, environ 0,005 $ par minute d\'audio envoyé et 0,03 $ par minute de voix traduite, un niveau gratuit existe ; deux sessions en mains libres). Il est censé rester muet quand on parle déjà la langue cible ; un filtre coupe les répétitions qui restent. Vos voix ElevenLabs, DeepL et Deepgram ne servent pas dans ce mode. Fonction nouvelle, en préversion chez Google : renvoyez-moi le journal si quelque chose cloche.'
+            ? ' Gemini traduit directement la parole en parole (modèle gemini-4-live-translate par défaut, environ 0,005 $ par minute d\'audio envoyé et 0,03 $ par minute de voix traduite, un niveau gratuit existe ; deux sessions en mains libres). Il est censé rester muet quand on parle déjà la langue cible ; un filtre coupe les répétitions qui restent. Vos voix ElevenLabs, DeepL et Deepgram ne servent pas dans ce mode. Fonction nouvelle, en préversion chez Google : renvoyez-moi le journal si quelque chose cloche.'
             : ''}
           {strategy === 'openai'
             ? ` ${t("OpenAI traduit directement la parole en parole (modèle gpt-realtime-translate, environ 0,034 $ par minute d'audio envoyé, deux fois plus en mains libres). Langues parlées possibles : {list}. Vos voix ElevenLabs, DeepL et Deepgram ne servent pas dans ce mode. Fonction nouvelle : renvoyez-moi le journal si quelque chose cloche.", { list: LIVE_OUTPUT_LANGUAGES.map((c) => getLanguage(c).label).join(', ') })}`
@@ -190,6 +222,23 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
             </Hint>
           </>
         )}
+        {strategy === 'gemini' && (
+          <>
+            <Text style={styles.label}>Modèle de Gemini</Text>
+            <View style={styles.row}>
+              <Chip label="Gemini 4 Live Translate" on={geminiModel === 'new'} onPress={() => setGeminiModel('new')} />
+              <Chip label="Ancien (3.5 préversion)" on={geminiModel === 'old'} onPress={() => setGeminiModel('old')} />
+            </View>
+            <Hint>Gemini 4 Live Translate (décembre 2026) : délai annoncé de moins de 2 s avant le début de la traduction, au lieu de plus de 3 s, et meilleur traitement de l'écho. Si le service le refuse ou si la traduction se dégrade, repassez sur l'ancien modèle.</Hint>
+            <Text style={styles.label}>Voix de Gemini</Text>
+            <Select
+              value={geminiVoice || null}
+              onChange={(id) => setGeminiVoice(id ?? '')}
+              options={[{ id: null, label: t('Automatique (la voix du modèle)') }, ...GEMINI_VOICES.map((v) => ({ id: v, label: v }))]}
+            />
+            <Hint>Expérimental : le modèle de traduction de Gemini est en préversion et la documentation de Google ne dit pas s’il accepte une voix choisie. Si le service la refuse, l’application réessaie toute seule avec la voix du modèle et le journal le dit. OpenAI ne propose aucun choix de voix pour sa traduction en direct.</Hint>
+          </>
+        )}
         {strategy === 'mistral' && (() => {
           const langs = [...new Set([languages.A, languages.B].map((c) => mistralVoiceLanguage(c)).filter(Boolean))];
           if (!langs.length) return null;
@@ -244,21 +293,25 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         </Section>
 
         <Section title="Clés API" subtitle={complete ? '✓ complètes' : '⚠ à renseigner'} open={!!openSection.keys} onToggle={() => toggle('keys')}>
-        {SETUP_FIELDS.filter((f) => (f.name === 'EXPO_PUBLIC_WEB_PROXY_URL' ? web : live ? LIVE_FIELDS[strategy].includes(f.name) : !OTHER_LIVE_FIELDS.includes(f.name))).map((f) => (
-          <Fragment key={f.name}>
-            <Text style={styles.label}>{f.label}</Text>
-            <TextInput
-              style={styles.input}
-              value={values[f.name] ?? ''}
-              onChangeText={(t) => setValues((v) => ({ ...v, [f.name]: t }))}
-              autoCapitalize="none"
-              autoCorrect={false}
-              secureTextEntry={f.secret}
-              placeholderTextColor={palette().placeholder}
-              placeholder={f.name === 'EXPO_PUBLIC_OPENAI_API_KEY' ? 'sk-… (obligatoire pour OpenAI live)' : f.name === 'EXPO_PUBLIC_GEMINI_API_KEY' ? 'AIza… (obligatoire pour Gemini live)' : f.name === 'EXPO_PUBLIC_MISTRAL_API_KEY' ? 'clé Mistral (console.mistral.ai)' : f.name === 'EXPO_PUBLIC_BYTEPLUS_API_KEY' ? 'clé Seed Speech (pas une clé ModelArk)' : f.name === 'EXPO_PUBLIC_DOUBAO_SPEAKER_ID' ? 'ex. S_xxxxxxxx (voix enrôlée dans la console)' : f.optional ? 'sk-or-… (laisser vide si inutilisé)' : f.secret ? '••••••••' : 'ex. 21m00Tcm4TlvDq8ikWAM'}
-            />
-          </Fragment>
-        ))}
+        {mainFields.map((f) => keyField(f))}
+        {extraFields.length > 0 && (
+          <>
+            <Pressable
+              style={[styles.chip, { alignSelf: 'flex-start', marginTop: 20 }]}
+              onPress={() => setShowExtraKeys((v) => !v)}
+              accessibilityRole="button"
+              accessibilityState={{ expanded: showExtraKeys }}
+            >
+              <Text style={styles.chipText}>{`${showExtraKeys ? '▾' : '▸'} ${t('Clés facultatives')}`}</Text>
+            </Pressable>
+            {showExtraKeys && (
+              <>
+                <Hint>Utilisées par certaines options : DeepL et ElevenLabs (options de Mistral live), OpenRouter (comptes rendus de réunion), DeepL (caméra), Deepgram (réunions), et les clés des autres modes.</Hint>
+                {extraFields.map((f) => keyField(f))}
+              </>
+            )}
+          </>
+        )}
         <Pressable
           style={[styles.chip, { alignSelf: 'flex-start', marginTop: 20 }, testing && styles.disabled]}
           disabled={testing}
@@ -272,7 +325,9 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
               return;
             }
             if (strategy === 'doubao') {
-              setReport({ doubao: { ok: !!(v('EXPO_PUBLIC_BYTEPLUS_API_KEY') && v('EXPO_PUBLIC_DOUBAO_SPEAKER_ID')), message: 'la clé ne peut se vérifier qu\'en ouvrant une session : lancez une traduction courte (chinois ↔ français ou anglais)' }, voices: [] });
+              // The speaker_id is needed for the cloned voice only (preset / automatic voices do without).
+              const ok = !!v('EXPO_PUBLIC_BYTEPLUS_API_KEY') && (doubaoVoiceKind !== 'clone' || !!v('EXPO_PUBLIC_DOUBAO_SPEAKER_ID'));
+              setReport({ doubao: { ok, message: 'la clé ne peut se vérifier qu\'en ouvrant une session : lancez une traduction courte (chinois ↔ français ou anglais)' }, voices: [] });
               setTesting(false);
               return;
             }
@@ -315,23 +370,23 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
             ['Deepgram', report.deepgram],
             ['DeepL', report.deepl],
             ['ElevenLabs', report.elevenlabs],
-            ['Voix A', report.voices?.[0]],
-            ['Voix B', report.voices?.[1]],
+            [t('Voix A'), report.voices?.[0]],
+            [t('Voix B'), report.voices?.[1]],
           ]
             .filter(([, r]) => r)
             .map(([name, r]) => (
               <Text key={name} style={r.ok ? styles.good : styles.bad}>
-                {`${r.ok ? '✓' : '✗'} ${name} : ${r.message}`}
+                {`${r.ok ? '✓' : '✗'} ${name} : ${say(r)}`}
               </Text>
             ))}
         {report?.steps?.map((s) => (
           <Text key={s.name} style={s.ok ? styles.good : styles.bad}>
-            {`${s.ok ? '✓' : '✗'} ${s.name} : ${s.message}`}
+            {`${s.ok ? '✓' : '✗'} ${t(s.name)} : ${say(s)}`}
           </Text>
         ))}
         {report?.languages?.map((l) => (
           <Text key={l.label} style={l.deepgram.ok && l.deepl.ok ? styles.good : styles.bad}>
-            {`${l.deepgram.ok && l.deepl.ok ? '✓' : '✗'} ${l.label} — Deepgram : ${l.deepgram.message} · DeepL : ${l.deepl.message}`}
+            {`${l.deepgram.ok && l.deepl.ok ? '✓' : '✗'} ${l.label} — Deepgram : ${say(l.deepgram)} · DeepL : ${say(l.deepl)}`}
           </Text>
         ))}
         </Section>
@@ -352,7 +407,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         </Hint>
         <Chip
           label={micAgc ? '✓ Gain automatique du téléphone' : 'Gain automatique du téléphone : non'}
-          on={micAgc}
+          on={micAgc} toggle
           onPress={() => setMicAgc((v) => !v)}
         />
         <Hint>
@@ -379,7 +434,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           <Text style={styles.gainValue}>{formatGain(micGain)}</Text>
         </View>
         <Slider value={micGain === 'auto' ? gainToValue(4) : gainToValue(micGain)} disabled={micGain === 'auto'} onChange={(v) => setMicGain(valueToGain(v))} />
-        <Chip label={micGain === 'auto' ? '✓ Automatique' : 'Automatique : non (gain fixe)'} on={micGain === 'auto'} onPress={() => setMicGain((g) => (g === 'auto' ? 4 : 'auto'))} />
+        <Chip label={micGain === 'auto' ? '✓ Automatique' : 'Automatique : non (gain fixe)'} on={micGain === 'auto'} toggle onPress={() => setMicGain((g) => (g === 'auto' ? 4 : 'auto'))} />
         <Hint>
           Auto amplifie fortement la voix faible ou lointaine (jusqu'à ×60) sans amplifier le bruit. Évitez les gains fixes élevés (×16, ×32) : ils font saturer la voix dès qu'elle monte, ce qui fait rater des mots.
           La barre de volume s'affiche pendant l'enregistrement.
@@ -410,7 +465,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
               <Chip label="Toujours Mistral" on={mistralTranslator === 'mistral'} onPress={() => setMistralTranslator('mistral')} />
             </View>
             <Hint>
-              La reconnaissance et la voix restent celles de Mistral. Pour la traduction, DeepL (votre clé DeepL, saisie pour le mode Classique) évite les limites des modèles de Mistral : il reconnaît lui-même la langue de chaque phrase. « Auto » essaie d'abord Mistral et prend DeepL quand Mistral refuse (limite, modèle absent de votre abonnement). « Toujours DeepL » est le plus fiable si votre compte Mistral est limité.
+              La reconnaissance et la voix restent celles de Mistral. Pour la traduction, DeepL (votre clé DeepL, à saisir dans Clés API → Clés facultatives) évite les limites des modèles de Mistral : il reconnaît lui-même la langue de chaque phrase. « Auto » essaie d'abord Mistral et prend DeepL quand Mistral refuse (limite, modèle absent de votre abonnement). « Toujours DeepL » est le plus fiable si votre compte Mistral est limité.
             </Hint>
             <Text style={styles.label}>Qualité de la traduction (Mistral live)</Text>
             <View style={styles.chips}>
@@ -421,7 +476,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
               « Meilleure » demande d'abord le modèle moyen de Mistral (plus juste en chinois, avec les noms et les longues phrases) et passe automatiquement aux petits si votre compte est limité. « Plus rapide » part du petit modèle : si le retard vous gêne, choisissez-le.
             </Hint>
             <Text style={styles.label}>Contexte de la conversation</Text>
-            <Chip label={mistralAutoContext ? 'Détecté automatiquement (sujet, noms, termes)' : 'Détection automatique désactivée'} on={mistralAutoContext} onPress={() => setMistralAutoContext((v) => !v)} />
+            <Chip label={mistralAutoContext ? 'Détecté automatiquement (sujet, noms, termes)' : 'Détection automatique désactivée'} on={mistralAutoContext} toggle onPress={() => setMistralAutoContext((v) => !v)} />
             <Hint>
               Toutes les quelques phrases, Mistral relit ce qui vient d'être dit et tient à jour des notes : de quoi on parle, comment s'écrivent les noms de marques ou de personnes (même mal entendus), quel mot choisir pour chaque terme technique. Ces notes sont données au traducteur avec chaque phrase, et gardées une demi-heure si vous relancez l'écoute. Le journal écrit « contexte détecté ». Cela ajoute un petit appel toutes les 40 secondes au plus.
             </Hint>
@@ -439,7 +494,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
               Facultatif : ce que vous écrivez ici s'ajoute à ce qui est détecté (600 caractères au plus). Utile pour un nom que vous savez à l'avance.
             </Hint>
             <Text style={styles.label}>Voix de Mistral live</Text>
-            <Chip label={elevenVoiceForAll ? 'Mes voix ElevenLabs pour toutes les langues' : 'Voix Mistral (ElevenLabs seulement en secours)'} on={elevenVoiceForAll} onPress={() => setElevenVoiceForAll((v) => !v)} />
+            <Chip label={elevenVoiceForAll ? 'Mes voix ElevenLabs pour toutes les langues' : 'Voix Mistral (ElevenLabs seulement en secours)'} on={elevenVoiceForAll} toggle onPress={() => setElevenVoiceForAll((v) => !v)} />
             <Hint>
               Mistral parle 9 langues avec ses voix prédéfinies. Activée, cette option fait parler **toutes** les langues par vos voix ElevenLabs (les deux voix des réglages, clonées si vous les avez clonées) : il faut une clé ElevenLabs. Sinon ElevenLabs ne prend le relais que pour le chinois, le japonais…
             </Hint>
@@ -447,7 +502,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         )}
 
         <Text style={styles.label}>Connexion faible débit</Text>
-        <Chip label={lowBandwidth ? 'Mode faible débit activé' : 'Mode faible débit désactivé'} on={lowBandwidth} onPress={() => setLowBandwidth((v) => !v)} />
+        <Chip label={lowBandwidth ? 'Mode faible débit activé' : 'Mode faible débit désactivé'} on={lowBandwidth} toggle onPress={() => setLowBandwidth((v) => !v)} />
         <Hint>
           Pour un réseau lent ou instable. L'appli n'envoie plus le son pendant que personne ne parle (une demi-seconde de son avant la voix et deux secondes de silence après sont conservées pour que la fin des phrases soit bien comprise), ce qui réduit fortement les données envoyées. Avec Mistral : voix ElevenLabs plus légère, deux fois plus de patience avant d'abandonner une demande, et pas d'appel de fond pour le contexte. Le journal indique la part du son réellement envoyée. Les phrases en retard sont de toute façon affichées avant leur voix.
         </Hint>
@@ -455,7 +510,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         <Text style={styles.label}>Mains libres : écho</Text>
         <Chip
           label={muteWwp(muteWhilePlaying)}
-          on={muteWhilePlaying}
+          on={muteWhilePlaying} toggle
           onPress={() => setMuteWhilePlaying((v) => !v)}
         />
         <Hint>
@@ -488,6 +543,20 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         <Hint>
           Accélère la parole traduite sans la rendre aiguë (le ton de la voix reste le même). Utile quand la traduction prend du retard sur celui qui parle : une voix plus rapide rattrape plus vite. Au-delà de ×1.5 elle devient moins naturelle. Cela s'applique à tous les services.
         </Hint>
+        <Chip
+          label={voiceCatchUp ? '✓ Rattrapage automatique du retard' : 'Rattrapage automatique du retard (désactivé)'}
+          on={voiceCatchUp} toggle
+          onPress={() => setVoiceCatchUp(!voiceCatchUp)}
+        />
+        {live ? (
+        <Hint>
+          Quand la voix traduite a plus de 3 s de retard (longue prise de parole : la traduction dure plus longtemps que ce qui est dit), elle est lue jusqu'à ×1,3 plus vite pour revenir à l'heure. Rien ne change quand la voix est à l'heure. Décochez si vous entendez des coupures.
+        </Hint>
+        ) : (
+        <Hint>
+          Quand une phrase traduite doit attendre que la précédente ait fini d'être dite, elle est lue un peu plus vite (jusqu'à +0,5, sans dépasser ×1,6) pour que la voix rattrape celui qui parle. La vitesse que vous avez choisie n'est jamais baissée, et rien ne change quand la voix est à l'heure. Réservé au mode Classique : les services en direct (OpenAI, Gemini, Doubao, Mistral) jouent leur voix à la vitesse choisie ci-dessus.
+        </Hint>
+        )}
         {!live && (<>
         <Text style={styles.label}>Réactivité de la traduction</Text>
         <View style={styles.chips}>
@@ -504,7 +573,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         <Text style={styles.label}>Voix en flux (expérimental)</Text>
         <Chip
           label={streamVoice ? '✓ Commencer à parler avant la fin de la synthèse' : 'Voix en flux : non'}
-          on={streamVoice}
+          on={streamVoice} toggle
           onPress={() => setStreamVoice((v) => !v)}
         />
         <Hint>
@@ -517,7 +586,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         <Text style={styles.label}>À qui appartient la voix ?</Text>
         <Chip
           label={voiceBySpeaker ? '✓ Voix liée à la personne qui parle' : 'Voix liée à la langue entendue (par défaut)'}
-          on={voiceBySpeaker}
+          on={voiceBySpeaker} toggle
           onPress={() => setVoiceBySpeaker((v) => !v)}
         />
         <Hint>
@@ -638,10 +707,16 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           disabled={!complete || saving}
           onPress={async () => {
             setSaving(true);
-            await saveKeys(values);
-            const saved = await saveSettings({ ...settings, strategy, languages, background, micGain, voiceVolume, voiceSpeed, input, micSource, micAgc, streamVoice, speed, muteWhilePlaying, outputMode: web ? 'stereo' : outputMode, elevenVoiceForAll, mistralQuality, mistralGlossary, mistralAutoContext, mistralTranslator, lowBandwidth, voiceBySpeaker, theme, uiLang, doubaoVoiceKind, doubaoVoices, mistralVoices, recentPairs: rememberPair(settings.recentPairs, languages) });
-            setSaving(false);
-            onDone(saved);
+            let saved;
+            try {
+              await saveKeys(values);
+              saved = await saveSettings({ ...settings, strategy, languages, background, micGain, voiceVolume, voiceSpeed, voiceCatchUp, input, micSource, micAgc, streamVoice, speed, muteWhilePlaying, outputMode: web ? 'stereo' : outputMode, elevenVoiceForAll, mistralQuality, mistralGlossary, mistralAutoContext, mistralTranslator, lowBandwidth, voiceBySpeaker, theme, uiLang, doubaoVoiceKind, doubaoVoices, mistralVoices, geminiVoice, geminiModel, recentPairs: rememberPair(settings.recentPairs, languages) });
+            } catch (error) {
+              Alert.alert(t('Enregistrement impossible'), String(error?.message ?? error));
+            } finally {
+              setSaving(false);
+            }
+            if (saved) onDone(saved);
           }}
         >
           <Text style={styles.buttonText}>Enregistrer</Text>
@@ -650,6 +725,20 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
     </SafeAreaView>
   );
 }
+
+/** Example shown in each key field (« placeholder »). */
+const KEY_PLACEHOLDERS = {
+  EXPO_PUBLIC_OPENAI_API_KEY: 'sk-… (obligatoire pour OpenAI live)',
+  EXPO_PUBLIC_GEMINI_API_KEY: 'AIza… (obligatoire pour Gemini live)',
+  EXPO_PUBLIC_MISTRAL_API_KEY: 'clé Mistral (console.mistral.ai)',
+  EXPO_PUBLIC_BYTEPLUS_API_KEY: 'clé Seed Speech (pas une clé ModelArk)',
+  EXPO_PUBLIC_DOUBAO_SPEAKER_ID: 'ex. S_xxxxxxxx (voix enrôlée dans la console)',
+  EXPO_PUBLIC_OPENROUTER_API_KEY: 'sk-or-… (laisser vide si inutilisé)',
+  EXPO_PUBLIC_WEB_PROXY_URL: 'https://dualcast-relay.votre-compte.workers.dev',
+};
+
+/** A test result in the interface language: a message with a variable part comes with its key (see keyTest.js). */
+const say = (r) => (r?.key ? t(r.key, r.vars) : t(String(r?.message ?? '')));
 
 const muteWwp = (on) => (on ? '✓ Couper le micro pendant la voix traduite' : 'Couper le micro pendant la voix traduite : non');
 
@@ -686,13 +775,14 @@ function SummaryLine({ label, value, good, bad }) {
   );
 }
 
-function Chip({ label, on, onPress }) {
+/** A choice among several (`selected`), or with `toggle` an on/off option (a switch for screen readers). */
+function Chip({ label, on, onPress, toggle }) {
   return (
     <Pressable
       style={[styles.chip, on && styles.chipOn]}
       onPress={onPress}
-      accessibilityRole="button"
-      accessibilityState={{ selected: on }}
+      accessibilityRole={toggle ? 'switch' : 'button'}
+      accessibilityState={toggle ? { checked: !!on } : { selected: on }}
     >
       <Text style={styles.chipText}>{label}</Text>
     </Pressable>

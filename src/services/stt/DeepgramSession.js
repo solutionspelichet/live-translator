@@ -15,6 +15,9 @@ const MAX_BACKOFF_MS = 5000;
 const MAX_PENDING_CHUNKS = 300; // ≈ 30 s of audio at 100 ms per chunk
 const KEEPALIVE_AFTER_MS = 3000; // Deepgram closes a socket that gets neither audio nor KeepAlive for ~10 s
 const ZOMBIE_AFTER_MS = 15000; // open socket that answers nothing while audio is sent: it is dead (Doze, Wi-Fi sleep)
+// Memory bounds for long sessions (a 2 h meeting): the transcript kept for finish() and the text of the utterance in progress.
+const MAX_FINALS = 500;
+const MAX_UTTERANCE_FINALS = 30;
 
 /**
  * One push-to-talk utterance = one Deepgram streaming session (Nova-2).
@@ -23,7 +26,9 @@ const ZOMBIE_AFTER_MS = 15000; // open socket that answers nothing while audio i
  */
 export default class DeepgramSession {
   /**
-   * @param {{language: string, sampleRate: number, onInterim?: (text: string) => void,
+   * `onInterim(text, partial)`: `text` is the utterance in progress (its validated sentences since the last pause + the
+   * unfinished words), `partial` only the unfinished words (empty right after a final).
+   * @param {{language: string, sampleRate: number, onInterim?: (text: string, partial: string) => void,
    *          onFinal?: (text: string, confidence?: number, words?: object[]) => void, onUtteranceEnd?: () => void,
    *          onError?: (error: Error) => void}} opts
    */
@@ -37,7 +42,8 @@ export default class DeepgramSession {
     this.onInterim = onInterim;
     this.onFinal = onFinal;
     this.onUtteranceEnd = onUtteranceEnd;
-    this.finals = [];
+    this.finals = []; // validated text of the whole session (bounded: MAX_FINALS)
+    this.utteranceFinals = []; // validated text since the last UtteranceEnd (what the interim shows)
     this.lastInterim = '';
     this.pending = []; // audio captured while the socket is still handshaking
     this.isOpen = false;
@@ -141,7 +147,12 @@ export default class DeepgramSession {
       try {
         this.ws.close();
       } catch {}
-      this.retryTimer = this.timers.setTimeout(() => !this.settled && this.connect(), Math.min(400 * this.retries, MAX_BACKOFF_MS));
+      this.retryTimer = this.timers.setTimeout(() => {
+        if (this.settled) return;
+        // This attempt may fail too (still offline): its error/close must schedule the next one, not be ignored.
+        this.reconnecting = false;
+        this.connect();
+      }, Math.min(400 * this.retries, MAX_BACKOFF_MS));
       return;
     }
     this.fail(new Error(`Deepgram : connexion impossible ou interrompue (${reason || 'clé invalide ou réseau ?'})`));
@@ -155,13 +166,16 @@ export default class DeepgramSession {
     } catch {
       return;
     }
-    if (msg.type === 'UtteranceEnd') return this.onUtteranceEnd?.();
+    if (msg.type === 'UtteranceEnd') {
+      this.utteranceFinals = []; // a pause: the next interim starts a new utterance
+      return this.onUtteranceEnd?.();
+    }
     if (msg.type !== 'Results') return;
     const alt = msg.channel?.alternatives?.[0];
     const text = alt?.transcript?.trim();
     if (!text) return;
     if (msg.is_final) {
-      this.finals.push(text);
+      this.pushFinal(text);
       this.lastInterim = '';
       this.lastFinalAt = Date.now();
       this.onFinal?.(text, alt?.confidence, alt?.words); // lets the caller translate while the user is still talking
@@ -169,7 +183,14 @@ export default class DeepgramSession {
       if (!this.lastInterim) this.firstInterimAt = Date.now();
       this.lastInterim = text;
     }
-    this.onInterim?.([...this.finals, this.lastInterim].filter(Boolean).join(' '));
+    this.onInterim?.([...this.utteranceFinals, this.lastInterim].filter(Boolean).join(' '), this.lastInterim);
+  }
+
+  pushFinal(text) {
+    this.finals.push(text);
+    if (this.finals.length > MAX_FINALS) this.finals.splice(0, this.finals.length - MAX_FINALS);
+    this.utteranceFinals.push(text);
+    if (this.utteranceFinals.length > MAX_UTTERANCE_FINALS) this.utteranceFinals.shift();
   }
 
   /** Ask Deepgram to validate what it has so far when a run of speech has gone on too long. */
@@ -262,7 +283,7 @@ export default class DeepgramSession {
     this.timers.clearInterval(this.forceFinalTimer);
     // If the last words never got an is_final before close, keep the best interim guess.
     if (this.lastInterim) {
-      this.finals.push(this.lastInterim);
+      this.pushFinal(this.lastInterim);
       this.onFinal?.(this.lastInterim);
       this.lastInterim = '';
     }
@@ -273,6 +294,8 @@ export default class DeepgramSession {
   }
 
   fail(err) {
+    if (this.settled) return; // reported once (a dying socket fires both onerror and onclose)
+    this.settled = true;
     this.timers.clearTimeout(this.timer);
     this.timers.clearTimeout(this.retryTimer);
     this.timers.clearInterval(this.forceFinalTimer);
