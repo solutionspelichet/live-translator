@@ -388,7 +388,8 @@ export default class LiveGate {
       // writes what was really said (it hands another language back as it is), the other one invents a text in its own language.
       // `faithful` says which one this direction is: the witness of the language spoken is then the faithful session's transcript.
       const witness = this.faithful === null || this.faithful ? this.reference(now, this.shortWindowMs) || ref : this.peerText(now);
-      const said = latinLanguageOf(witness);
+      // the END of what was said first (the other person may have just started in the other language), the whole window otherwise
+      const said = latinLanguageOf(tailText(witness, 24)) ?? latinLanguageOf(witness);
       const heard = latinLanguageOf(output);
       if (said && heard && said === heard) {
         this.why = `même langue que le texte dit (${said})`;
