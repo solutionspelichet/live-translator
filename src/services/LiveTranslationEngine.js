@@ -372,6 +372,7 @@ export default class LiveTranslationEngine {
       this.armIdleStop(turn);
       d.inText += delta;
       if (turn.spotter) this.checkSpotted(turn);
+      for (const x of turn.dirs) if (x !== d) x.gate?.hearSibling?.(delta); // every text counts for « Chinese is spoken right now »
       if (d.gate?.faithful !== false) for (const x of turn.dirs) if (x !== d) x.gate?.hear(delta); // only a faithful transcript tells the language spoken
       const released = d.gate ? d.gate.text('in', delta) : [];
       released.forEach((samples) => this.play(turn, d, samples));

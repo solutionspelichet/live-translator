@@ -93,10 +93,10 @@ test('LiveGate: a burst let through on a few words is cut when it turns out to r
   assert.equal(g.playing, true);
   g.text('in', '你好小雨我叫李明很高兴认识你我也很喜欢听音乐', 300);
   g.text('out', '你好小雨我叫黎明很高兴认识你', 310);
-  g.text('out', '我也很喜欢听音乐你喜欢听谁的歌', 320);
-  g.text('out', '嗯我喜欢周杰伦', 330);
+  g.text('out', '我也很喜欢听音乐你喜欢听谁的歌', 700);
+  g.text('out', '嗯我喜欢周杰伦', 1300);
   assert.equal(g.playing, false);
-  assert.deepEqual(g.audio(new Float32Array(4).fill(0.1), 340), []);
+  assert.deepEqual(g.audio(new Float32Array(4).fill(0.1), 1340), []);
 });
 
 test('LiveGate: the same direction goes from TRANSLATING to REPEATING when the other person starts talking over the translation', () => {
@@ -109,11 +109,11 @@ test('LiveGate: the same direction goes from TRANSLATING to REPEATING when the o
   // The Chinese person answers before the translation has ended: the service now just repeats the Chinese.
   g.text('in', '好的没问题我们明天早上九点见面吧', 5000);
   g.text('out', '好的没问题', 5100);
-  g.text('out', '我们明天早上九点见面吧', 5200);
-  g.text('out', '到时候我会带上所有的文件', 5300);
-  g.text('in', '到时候我会带上所有的文件', 5350);
-  g.text('out', '你也记得带上合同', 5400);
-  g.text('in', '你也记得带上合同', 5450);
+  g.text('out', '我们明天早上九点见面吧', 5400);
+  g.text('out', '到时候我会带上所有的文件', 5900);
+  g.text('in', '到时候我会带上所有的文件', 5950);
+  g.text('out', '你也记得带上合同', 6400);
+  g.text('in', '你也记得带上合同', 6450);
   assert.equal(g.playing, false, 'the repetition of the Chinese answer is cut');
 });
 
@@ -127,8 +127,8 @@ test('LiveGate: the other direction goes from REPEATING to TRANSLATING when the 
   // Now the Chinese person answers: this direction (target French) really translates.
   g.text('in', '好的没问题我们明天早上九点见面吧', 5000);
   g.text('out', "D'accord, pas de problème, on se retrouve", 5100);
-  g.text('out', 'demain matin à neuf heures, et je', 5200);
-  g.text('out', 'ramènerai tous les documents nécessaires', 5300);
+  g.text('out', 'demain matin à neuf heures, et je', 5400);
+  g.text('out', 'ramènerai tous les documents nécessaires', 5700);
   assert.equal(g.playing, true, 'the translation of the answer is no longer silenced');
 });
 

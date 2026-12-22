@@ -141,6 +141,24 @@ export function cjkShare(text) {
 }
 
 /**
+ * The END of a text: its last `budget` units (a Chinese character = 1, a Latin letter ≈ 0.34, so a word ≈ 1.7). At a change of
+ * speaker a window of several seconds still holds mostly the previous language; only the last words tell what is spoken NOW.
+ */
+export function tailText(text, budget = 12) {
+  const chars = [...String(text ?? '')];
+  let units = 0;
+  let i = chars.length;
+  while (i > 0 && units < budget) {
+    i--;
+    const c = chars[i];
+    units += CJK.test(c) ? 1 : /\p{L}/u.test(c) ? 0.34 : 0;
+  }
+  // not in the middle of a Latin word
+  while (i > 0 && /\p{L}/u.test(chars[i]) && !CJK.test(chars[i]) && /\p{L}/u.test(chars[i - 1]) && !CJK.test(chars[i - 1])) i--;
+  return chars.slice(i).join('');
+}
+
+/**
  * Hands-free runs two sessions on the same microphone, one per direction (A→B and B→A). Whatever the
  * speaker says, the direction whose target is the language ALREADY spoken just repeats it. The gate holds
  * a direction's audio until its translated text can be compared with what was just SAID, then either lets the
@@ -160,14 +178,15 @@ export default class LiveGate {
    *   user's language: Latin speech in another language is then translated for the user only
    *   `fallback`: when nothing can be compared (no source transcript), may this direction play? (default: yes)
    */
-  constructor({ minChars = 8, holdMs = 2000, threshold = 0.6, windowMs = 12000, recheckChars = 16, tailChars = 40, recheckStep = 12, scriptRule = false, foreignRule = null, shortWindowMs = 6000, fallback = null, faithful = null, sourceBase = '', targetBase = '', spokenTtlMs = 7000, heardTtlMs = 15000, peerNeedsOutput = false } = {}) {
-    Object.assign(this, { minChars, holdMs, threshold, windowMs, recheckChars, tailChars, recheckStep, scriptRule, foreignRule, shortWindowMs, fallback, faithful, sourceBase, targetBase, spokenTtlMs, heardTtlMs, peerNeedsOutput });
+  constructor({ minChars = 8, holdMs = 2000, threshold = 0.6, windowMs = 12000, recheckChars = 16, tailChars = 40, recheckStep = 12, scriptRule = false, foreignRule = null, shortWindowMs = 6000, fallback = null, faithful = null, sourceBase = '', targetBase = '', spokenTtlMs = 7000, heardTtlMs = 15000, peerNeedsOutput = false, flipMs = 500 } = {}) {
+    Object.assign(this, { minChars, holdMs, threshold, windowMs, recheckChars, tailChars, recheckStep, scriptRule, foreignRule, shortWindowMs, fallback, faithful, sourceBase, targetBase, spokenTtlMs, heardTtlMs, peerNeedsOutput, flipMs });
     this.spokenLang = null; // { base, at }: the language the service says is spoken (Gemini)
     this.spottedBase = ''; // the language the detector spots (only known once it has said something)
     this.dgLog = []; // what the detector wrote lately ({ at, text }, finals) and its last interim text
     this.trace = []; // decisions taken (for the journal): { at, mode, basis, why }
     this.log = []; // source transcript pieces: { at, text } — survives resets (it describes the speech, not a burst)
     this.peerLog = []; // what the OTHER direction's session transcribed (it hears the same speech, with its own language settings)
+    this.siblingLog = []; // every text the other direction's session wrote, faithful or not (see cjkSpokenNow)
     this.reset();
   }
 
@@ -179,6 +198,7 @@ export default class LiveGate {
     this.held = [];
     this.heldSince = 0;
     this.lastCheckLen = 0;
+    this.heardSinceCheck = 0;
     this.streak = { to: null, n: 0 };
   }
 
@@ -194,6 +214,39 @@ export default class LiveGate {
   hear(delta, now = Date.now()) {
     this.peerLog.push({ at: now, text: delta, confirmed: !this.peerNeedsOutput });
     this.peerLog = this.peerLog.filter((e) => e.at >= now - this.windowMs * 3);
+    this.heardSinceCheck += delta.length;
+    if (this.mode !== 'undecided') this.reevaluate(now);
+  }
+
+  /** Every text the other direction's session writes about the same speech (also when that session is not the faithful one). */
+  hearSibling(delta, now = Date.now()) {
+    this.siblingLog.push({ at: now, text: delta });
+    this.siblingLog = this.siblingLog.filter((e) => e.at >= now - this.windowMs * 3);
+    this.heardSinceCheck += delta.length;
+    if (this.mode !== 'undecided') this.reevaluate(now);
+  }
+
+  /**
+   * Is Chinese (Japanese, Korean, Cyrillic…) being spoken RIGHT NOW? In a pair of two scripts the session whose own language is
+   * written in Latin letters only writes Chinese when Chinese is spoken (a shared transcript says it directly). The last words it wrote
+   * decide, not a window of several seconds: in a meeting the other person answered in Chinese right after English, the detector's
+   * « English » verdict was still fresh (7 s), the Chinese was read back in Chinese and its English translation was silenced.
+   * A verdict of the detector that came AFTER that text wins (the speaker went back to English).
+   */
+  cjkSpokenNow(now = Date.now()) {
+    if (!this.scriptRule) return false;
+    // whose text: this session's when it is the Latin one (or when the transcript is shared), else the other session's — never the
+    // text of a session whose own language is the Chinese one (it writes Chinese whatever is spoken)
+    const mine = scriptOf(this.sourceBase) === 'latin' || this.faithful === null;
+    const entries = (mine ? this.log : this.siblingLog).filter((e) => e.at >= now - 5000);
+    if (!entries.length) return false;
+    const tail = tailText(entries.map((e) => e.text).join(''));
+    const count = [...tail].filter((c) => CJK.test(c)).length + tokens(tail).filter((w) => NONLATIN.test(w)).length * 2;
+    if (count < 4 || (cjkShare(tail) ?? 0) < 0.7) return false;
+    let lastAt = 0;
+    for (const e of entries) if (CJK.test(e.text) || NONLATIN.test(e.text)) lastAt = e.at;
+    const said = this.spokenLang;
+    return !(said && scriptOf(said.base) === 'latin' && said.at > lastAt);
   }
 
   /**
@@ -224,6 +277,8 @@ export default class LiveGate {
     this.notSpoken = !base && sp ? { base: sp, at: now, strong: Boolean(strong), since } : null;
     if (sp) this.spottedBase = sp;
     this.fromDetector = Boolean(sp); // a detector hint (Deepgram) can be wrong; the language a service announces itself (Gemini) is trusted
+    this.heardSinceCheck += 8; // a new verdict is news: the decision of the burst that is playing is checked again
+    if (this.mode !== 'undecided') this.reevaluate(now);
   }
 
   /** The words the detector wrote (it knows only the spotted language). */
@@ -267,6 +322,16 @@ export default class LiveGate {
    * `this.why` keeps the reason for the journal.
    */
   repeats(ref, output, now = Date.now()) {
+    this.sure = false; // set by evidence that needs no confirmation (see reevaluate)
+    // The last words written are Chinese: Chinese is spoken now, whatever was said (or detected) a few seconds ago. The direction that
+    // writes Chinese only hands it back; the one that starts from Chinese translates.
+    const targetScript = scriptOf(this.targetBase);
+    const sourceScript = scriptOf(this.sourceBase);
+    if ((targetScript || sourceScript) && this.cjkSpokenNow(now)) {
+      this.why = 'les derniers mots écrits sont en CJK : c\'est la langue parlée maintenant';
+      this.sure = true;
+      return targetScript ? targetScript === 'cjk' : sourceScript !== 'cjk';
+    }
     // The detector's own words against this session's transcript: another language is spoken, this direction (which starts from the spotted
     // language) has nothing to translate whatever it wrote — right now, not after the next verdict.
     if (this.fromDetector && this.textVerdict(now) === 'not') {
@@ -283,11 +348,11 @@ export default class LiveGate {
     if (this.spokenLang && now - this.spokenLang.at <= this.spokenTtlMs && this.targetBase && !chineseHeard) {
       const said = this.spokenLang.base;
       if (said === this.targetBase) {
-        this.why = `langue parlée « ${said} » (indiquée par le service) = langue de sortie`;
+        this.why = `langue parlée « ${said} » (${this.fromDetector ? 'détecteur' : 'indiquée par le service'}) = langue de sortie`;
         return true;
       }
       if (said === this.sourceBase) {
-        this.why = `langue parlée « ${said} » (indiquée par le service) : traduction`;
+        this.why = `langue parlée « ${said} » (${this.fromDetector ? 'détecteur' : 'indiquée par le service'}) : traduction`;
         return false;
       }
     }
@@ -340,9 +405,10 @@ export default class LiveGate {
       }
       const short = this.reference(now, this.shortWindowMs);
       // A few characters are enough when they are all Chinese: waiting for more text let both directions speak (Chinese heard twice).
-      const own = cjkShare(short) ?? cjkShare(ref) ?? shortCjkShare(short) ?? shortCjkShare(ref);
+      // the END of what was said first (what is spoken now), the whole window only when the end is too short to tell
+      const own = cjkShare(tailText(short)) ?? cjkShare(short) ?? cjkShare(ref) ?? shortCjkShare(short) ?? shortCjkShare(ref);
       const peerText = this.peerText(now);
-      const peer = peerText ? cjkShare(peerText) ?? shortCjkShare(peerText) : null;
+      const peer = peerText ? cjkShare(tailText(peerText)) ?? cjkShare(peerText) ?? shortCjkShare(peerText) : null;
       // Doubao: the transcript of the session of the ANCHOR language (Chinese, else English) tells what was said; the other session
       // invents a text in its own language. Services that share one transcript (or none): both texts count.
       const share = this.faithful === null ? (own === null && peer === null ? null : Math.max(own ?? 0, peer ?? 0)) : this.faithful ? own : peer;
@@ -395,6 +461,7 @@ export default class LiveGate {
     if (kind === 'in') {
       this.log.push({ at: now, text: delta });
       this.log = this.log.filter((e) => e.at >= now - this.windowMs * 3);
+      this.heardSinceCheck += delta.length;
     } else this.output += delta;
     if (this.mode === 'undecided') return this.tryDecide(now, false);
     else this.reevaluate(now);
@@ -417,17 +484,29 @@ export default class LiveGate {
    * that disagree with the current mode flip it.
    */
   reevaluate(now) {
-    if (this.output.length - this.lastCheckLen < this.recheckStep || this.output.trim().length < this.recheckChars) return;
-    this.lastCheckLen = this.output.length;
+    // A Chinese character says as much as 2 or 3 Latin letters: 16 Chinese characters are 4 seconds of speech, far too late to check.
+    const weight = (text) => text.length + [...text].filter((c) => CJK.test(c)).length * 1.5;
+    const size = weight(this.output);
+    // Checked again when the translated text grew, AND when something new was heard (source text of either session, a verdict on the
+    // language): the other person can start speaking while this direction still says its translation, and what he says is news first.
+    const grew = size - this.lastCheckLen >= this.recheckStep;
+    const heard = this.heardSinceCheck >= 4;
+    if ((!grew && !heard) || weight(this.output.trim()) < this.recheckChars) return;
+    this.lastCheckLen = size;
+    this.heardSinceCheck = 0;
     const ref = this.reference(now);
-    if (!ref.trim()) return; // nothing to compare: keep the decision
+    if (!ref.trim() && !this.siblingLog.length && !this.spokenLang) return; // nothing to compare: keep the decision
     const want = this.repeats(ref, this.output.slice(-this.tailChars), now) ? 'mute' : 'play';
     if (want === this.mode) {
       this.streak = { to: null, n: 0 };
       return;
     }
-    this.streak = this.streak.to === want ? { to: want, n: this.streak.n + 1 } : { to: want, n: 1 };
-    if (this.streak.n >= 2) {
+    this.streak = this.streak.to === want ? { to: want, n: this.streak.n + 1, since: this.streak.since } : { to: want, n: 1, since: now };
+    // Sure evidence flips at once. Otherwise two verdicts in a row — and, before SILENCING a voice that plays, a moment of persistence
+    // (a « yes » of the listener must not cut the translation he is listening to).
+    // (half of it before letting a silenced direction speak: its first words matter, but two stray verdicts must not let an echo out)
+    const lasted = now - this.streak.since >= (want === 'play' ? this.flipMs / 2 : this.flipMs);
+    if (this.sure || (this.streak.n >= 2 && lasted)) {
       this.setMode(want, 'compare', `bascule : ${this.why}`, now);
       this.streak = { to: null, n: 0 };
     }
@@ -451,7 +530,8 @@ export default class LiveGate {
     const expired = this.held.length > 0 && now - this.heldSince >= this.holdMs;
     if (!enough && !(expired && onAudio)) return [];
     // The faithful session wrote a text but has not translated it (yet): wait for its output, it may be English heard as Chinese.
-    if (!expired && this.peerPending(now)) return [];
+    // (not when the last words written are Chinese: that already says what is spoken)
+    if (!expired && this.peerPending(now) && !this.cjkSpokenNow(now)) return [];
     // Out of time without a way to compare: ask the fallback (default: let it through, better a duplicate than a loss).
     if (enough) this.setMode(this.repeats(ref, this.output, now) ? 'mute' : 'play', 'compare', this.why, now);
     else this.setMode(this.sourceNotSpoken(now) || (this.fallback && !this.fallback()) ? 'mute' : 'play', 'fallback', this.sourceNotSpoken(now) ? "le son n'est pas dans la langue de départ de ce sens" : 'rien à comparer (le frère décide)', now);
