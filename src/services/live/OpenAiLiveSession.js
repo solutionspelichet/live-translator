@@ -160,6 +160,22 @@ export default class OpenAiLiveSession {
     this.send({ type: 'session.input_audio_buffer.append', audio: base64Pcm16 });
   }
 
+  /** Replace a connection that stays open but answers nothing (the engine sees a voice in the microphone and no text coming back). */
+  restart(reason = 'session muette') {
+    if (this.dead || this.closing) return false;
+    this.onNote?.(`OpenAI live : ${reason} → nouvelle connexion`);
+    const old = this.ws;
+    this.ws = null; // its close is not a loss to reconnect from
+    this.ready = false;
+    try {
+      old?.close();
+    } catch {}
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.connect();
+    return true;
+  }
+
   lost(reason) {
     if (this.dead || this.closing) return;
     if (++this.attempts > MAX_ATTEMPTS) return this.fail(new ApiError('OpenAI', 0, `connexion perdue (${reason})`));

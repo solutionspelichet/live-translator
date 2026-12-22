@@ -302,10 +302,12 @@ class AudioRoutingService {
    * back to back on the Web Audio clock as they arrive, so speech starts after ~0.3 s instead of
    * after the whole sentence is ready. Rejects only when nothing at all could be played.
    */
-  async playStream(stream, pan, { volume = 1.0, prebufferSec = 0.15, lagMs = 0, catchUp = true, minLagMs = 1000, adaptiveOptions = undefined } = {}) {
+  async playStream(stream, pan, { volume = 1.0, prebufferSec = 0.15, lagMs = 0, catchUp = true, minLagMs = 1000, adaptiveOptions = undefined, whenBehind = false } = {}) {
     await this.init();
     // A voice that had to wait (lagMs) follows a reserve-aware catch-up (see adaptiveSpeed); otherwise the chosen speed, as before.
-    const adaptive = catchUp && this.catchUp && lagMs > minLagMs;
+    // whenBehind: a voice that started on time can fall behind WHILE it plays (a long speech: the translation lasts longer than the
+    // speech). The speed then follows the reserve of audio waiting, whatever the wait at the start (it never runs the voice dry).
+    const adaptive = catchUp && this.catchUp && (whenBehind || lagMs > minLagMs);
     let speed = this.voiceSpeed;
     const target = routeFor(pan, this.outputMode, this.speaker.available);
     if (target.route === 'speaker') {
@@ -371,6 +373,7 @@ class AudioRoutingService {
           // The stream holds everything that arrived while this burst waited its turn: that is the reserve (not only the piece in hand).
           const inStream = Math.max(joined.length, (stream.pushed ?? 0) - takenBefore);
           const waiting = Math.max(0, nextTime - ctx.currentTime) + inStream / inRate;
+          stream.waiting = waiting; // how far behind the voice is right now (shown on the screen)
           stream.maxWaiting = Math.max(stream.maxWaiting ?? 0, waiting); // for the journal: the reserve the catch-up could use
           const next = adaptiveSpeed(speed, waiting, this.voiceSpeed, adaptiveOptions);
           if (next !== speed) {

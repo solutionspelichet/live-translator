@@ -106,7 +106,7 @@ export default class MicrophoneStreamer {
       ({ buffer }) => this.handleSamples(buffer.getChannelData(0), buffer.sampleRate),
     );
     const res = await this.recorder.start();
-    if (res.status === 'error') throw new Error(`Recorder failed: ${res.message}`);
+    if (res.status === 'error') throw new Error(`Micro indisponible (${res.message}). Vérifiez qu'un micro est branché et que l'appli a le droit de l'utiliser.`);
     this.stats.backend = 'bibliothèque';
     this.running = true;
     this.stats.openedAt = Date.now();

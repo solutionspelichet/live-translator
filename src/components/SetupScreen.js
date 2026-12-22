@@ -78,6 +78,8 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const [mistralGlossary, setMistralGlossary] = useState(settings.mistralGlossary);
   const [mistralAutoContext, setMistralAutoContext] = useState(settings.mistralAutoContext);
   const [report, setReport] = useState(null); // result of « Tester mes clés »
+  // the result of a test belongs to the service it was run for: it must not stay under another one
+  useEffect(() => setReport(null), [strategy]);
   const [testing, setTesting] = useState(false);
   const [voices, setVoices] = useState(null); // voices of the ElevenLabs account
   const [voiceError, setVoiceError] = useState('');

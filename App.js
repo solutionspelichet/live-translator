@@ -198,6 +198,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
   const [diag, setDiag] = useState(null); // null = hidden
   const [texts, setTexts] = useState({ [SIDE.A]: '', [SIDE.B]: '' });
   const [handsFree, setHandsFree] = useState(settings.handsFree);
+  const [health, setHealth] = useState(null); // what goes wrong right now, in a few words (reconnecting, voice behind…), null when all is well
   const [latency, setLatency] = useState(null); // delay of the last translated sentence (ms), shown in the telemetry bar
   const [history, setHistory] = useState([]);
   const [showHistory, setShowHistory] = useState(false);
@@ -265,6 +266,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
         micIdle.onState(ev.state);
         holdLocks(ev.state);
         setState(ev.state);
+        if (ev.state === STATE.IDLE || ev.state === STATE.STARTING) setHealth(null);
         setActiveSide(ev.side);
         if (ev.state === STATE.STARTING) setTexts({ [SIDE.A]: '', [SIDE.B]: '' });
         // Distinct buzz = "the mic is really live, speak now".
@@ -298,6 +300,8 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
         // the screen being off the user has no other way to know.
         BackgroundService.start({ locks: false }).catch(() => {}); // the locks come back with it if a turn holds them
         Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning).catch(() => {});
+      } else if (ev.type === 'health') {
+        setHealth(ev.text ? { text: ev.text, vars: ev.vars } : null);
       } else if (ev.type === 'note') {
         EventLog.add(ev.text);
       } else if (ev.type === 'error') {
@@ -501,6 +505,7 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
         strategy={settings.strategy}
         state={state}
         latencyMs={latency}
+        health={health}
         right={<LanguageFlags size={30} value={settings.uiLang ?? defaultLocale()} onChange={(uiLang) => onSettingsChange({ ...settings, uiLang })} style={{ gap: 6 }} />}
       />
       <SplitScreen
@@ -563,6 +568,19 @@ function Translator({ settings, onSettingsChange, onOpenSettings, onOpenMeetings
             accessibilityHint={t('Le journal contient des extraits de vos conversations.')}
           >
             <Text style={styles.diagShareText}>Partager le journal complet</Text>
+          </Pressable>
+          <Pressable
+            style={styles.diagShare}
+            onPress={() =>
+              Alert.alert(t('Effacer le journal'), t('Le journal gardé sur ce téléphone sera effacé. Les réunions et l\'historique ne sont pas touchés.'), [
+                { text: t('Annuler'), style: 'cancel' },
+                { text: t('Effacer'), style: 'destructive', onPress: () => EventLog.clear().then(() => setDiag((d) => (d ? { ...d } : d))) },
+              ])
+            }
+            hitSlop={10}
+            accessibilityRole="button"
+          >
+            <Text style={styles.diagShareText}>Effacer le journal</Text>
           </Pressable>
           </View>
           <ScrollView style={styles.diagScroll} nestedScrollEnabled>

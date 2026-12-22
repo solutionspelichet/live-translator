@@ -62,7 +62,13 @@ export default {
     if (path === '/fetch') {
       const headers = new Headers(request.headers);
       for (const h of ['origin', 'referer', 'host', 'cf-connecting-ip', 'x-forwarded-for']) headers.delete(h);
-      const upstream = await fetch(url.toString(), { method: request.method, headers, body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body });
+      let upstream;
+      try {
+        // redirect: 'manual' — an allowed host must not be able to send the request (and the key in its headers) somewhere else
+        upstream = await fetch(url.toString(), { method: request.method, headers, redirect: 'manual', body: ['GET', 'HEAD'].includes(request.method) ? undefined : request.body });
+      } catch (error) {
+        return new Response(`upstream unreachable (${String(error?.message ?? error).slice(0, 80)})`, { status: 502, headers: cors(origin) });
+      }
       const out = new Response(upstream.body, upstream);
       for (const [k, v] of Object.entries(cors(origin))) out.headers.set(k, v);
       return out;

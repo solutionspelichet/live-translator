@@ -8,7 +8,7 @@ import { palette, themedStyles } from '../theme';
 import Icon from './Icon';
 
 /** Telemetry bar of the voice screen: live status pill (service + state dot) and the delay of the last sentence, in monospace. */
-export function TelemetryBar({ strategy, state, latencyMs, right }) {
+export function TelemetryBar({ strategy, state, latencyMs, right, health = null }) {
   const c = palette();
   const tone = statusTone(state);
   const dot = tone === 'live' ? c.successStrong : tone === 'busy' ? c.warnStrong : c.textFaint;
@@ -16,13 +16,19 @@ export function TelemetryBar({ strategy, state, latencyMs, right }) {
     <View style={styles.bar}>
       <View style={styles.pill}>
         <View style={[styles.dot, { backgroundColor: dot }]} />
-        <Plain style={styles.pillText}>{serviceName(strategy)}</Plain>
+        <Plain style={styles.pillText}>{t(serviceName(strategy))}</Plain>
       </View>
       <View style={styles.latency} accessibilityLabel={t('Délai de la dernière phrase')}>
         <Icon name="bolt" size={14} color={c.accent} stroke={2} />
         <Plain style={styles.mono}>{formatLatency(latencyMs)}</Plain>
       </View>
       <View style={styles.right}>{right}</View>
+      {health ? (
+        <View style={styles.health} accessibilityRole="alert" accessibilityLiveRegion="polite">
+          <View style={[styles.dot, { backgroundColor: c.warnStrong }]} />
+          <Plain style={styles.healthText}>{t(health.text, health.vars)}</Plain>
+        </View>
+      ) : null}
     </View>
   );
 }
@@ -79,11 +85,13 @@ export function SideHub({ flag, live, busy, onPress, label }) {
 const MONO = Platform.select({ ios: 'Menlo', default: 'monospace' });
 
 const styles = themedStyles((c) => StyleSheet.create({
-  bar: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingTop: Platform.select({ web: 'max(34px, calc(env(safe-area-inset-top) + 6px))', default: 34 }), paddingBottom: 2 },
+  bar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 10, paddingHorizontal: 14, paddingTop: Platform.select({ web: 'max(34px, calc(env(safe-area-inset-top) + 6px))', default: 34 }), paddingBottom: 2 },
   pill: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: c.surface, borderRadius: 999, paddingVertical: 7, paddingHorizontal: 12, borderWidth: StyleSheet.hairlineWidth, borderColor: c.border },
   dot: { width: 8, height: 8, borderRadius: 4 },
   pillText: { color: c.text, fontSize: 11.5, fontWeight: '600', letterSpacing: 0.8, fontFamily: MONO },
   latency: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  health: { flexBasis: '100%', flexDirection: 'row', alignItems: 'center', gap: 8, paddingTop: 2 },
+  healthText: { color: c.text, fontSize: 13, fontWeight: '600', flexShrink: 1 },
   mono: { color: c.textSoft, fontSize: 12.5, fontFamily: MONO },
   right: { flex: 1, flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center' },
   hubWrap: { width: 56, height: 56, alignItems: 'center', justifyContent: 'center' },

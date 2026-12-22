@@ -1,5 +1,6 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
+import { redact } from '../utils/redact';
 import BackgroundTimers from './BackgroundTimers';
 
 // Journal shown in the diagnostics panel: lets a tester see, after waking the screen, what happened meanwhile (app went
@@ -31,7 +32,7 @@ function scheduleSave() {
 
 export default {
   add(message) {
-    lines.push(`${stamp()} ${message}`);
+    lines.push(`${stamp()} ${redact(message)}`);
     if (lines.length > MAX) lines.shift();
     scheduleSave();
   },
@@ -56,6 +57,8 @@ export default {
 
   async clear() {
     lines.length = 0;
+    BackgroundTimers.clearTimeout(saveTimer); // a save already scheduled must not write the old lines back
+    saveTimer = null;
     try {
       await AsyncStorage.removeItem(KEY);
     } catch {}

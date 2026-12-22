@@ -194,7 +194,13 @@ export default class LiveTranslationEngine {
         onInputText: (text) => this.onText(turn, d, 'in', text),
         onOutputText: (text) => this.onText(turn, d, 'out', text),
         onInputLanguage: (code) => this.onSpokenLanguage(turn, code, false, d),
-        onStatus: (status) => status !== 'connecting' && (status === 'open' && (d.openedAt = Date.now()), this.emit({ type: 'note', text: `${this.profile.label} ${label} : ${status}` })),
+        onStatus: (status) => {
+          d.status = status;
+          this.checkHealth(turn);
+          if (status === 'connecting') return;
+          if (status === 'open') d.openedAt = Date.now();
+          this.emit({ type: 'note', text: `${this.profile.label} ${label} : ${status}` });
+        },
         onNote: (text) => this.emit({ type: 'note', text }),
         onWarning: (text) => this.emit({ type: 'warning', text }), // something to tell the user, without stopping the turn
         onTiming: (ms) => d.delays.push(ms), // pipelines that know how long a sentence took (Mistral): shown in the history
@@ -280,6 +286,7 @@ export default class LiveTranslationEngine {
         this.emit({ type: 'note', text: 'aiguillage : le détecteur de langue est arrêté → les deux sens écoutent et parlent de nouveau (une répétition est possible)' });
       }
       if (turn.router) this.pollHeld(turn);
+      if (Date.now() - (turn.healthAt ?? 0) >= 1000) this.checkHealth(turn);
       let quiet = null;
       for (const piece of toSend) {
         if (turn.router && !turn.router.broadcast) {
@@ -361,6 +368,25 @@ export default class LiveTranslationEngine {
     const why = d ? `le service annonce « ${said} »` : said ? `le détecteur entend « ${said} »` : `le détecteur n'entend pas « ${spotted} »`;
     this.applyRoute(turn, turn.router.evidence(index, Date.now(), { sure: Boolean(said) || strong, from: d ? turn.dirs.indexOf(d) : null }), why);
     this.pollHeld(turn);
+  }
+
+  /**
+   * What the user must know while the turn goes on, in a few words (null: all is well). It was only written in the journal: a
+   * connection being replaced or a voice 8 s behind looked like an app that had stopped working.
+   */
+  checkHealth(turn) {
+    if (this.turnId !== turn.id || turn.closed) return;
+    turn.healthAt = Date.now();
+    const behind = Math.max(0, ...[...turn.streams].map((s) => s.waiting ?? 0));
+    const vars = { s: Math.round(behind) };
+    let text = null;
+    if (turn.dirs.some((d) => /^reconnecting/.test(d.status ?? ''))) text = 'Reconnexion au service…';
+    else if (behind >= 4) text = 'Voix en retard de {s} s';
+    else if (turn.router?.broadcast) text = 'Détection de langue arrêtée : une répétition est possible';
+    const key = text ? `${text}${text.includes('{s}') ? vars.s : ''}` : null;
+    if (key === (turn.health ?? null)) return;
+    turn.health = key;
+    this.emit({ type: 'health', text, vars });
   }
 
   /** Voice that waited for the language of its sentence to be known (RouteGate.unconfirmed): played as soon as it is. */
@@ -590,7 +616,7 @@ export default class LiveTranslationEngine {
           // (it only speeds up while audio is waiting, so it never runs the voice dry)
           // A burst that waited more than 3 s behind the previous one (a long speech: the translated voice lasts longer than the speech and
           // the queue only grows — 22 s behind after a minute and a half) is read up to ×1.3 faster until the voice is back on time.
-          return this.audio.playStream(stream, PAN[d.to], { lagMs: Math.max(0, Date.now() - startedAt - 300), catchUp: true, minLagMs: 3000, adaptiveOptions: { upAt: 3, maxBoost: 0.3, cap: 1.5 } });
+          return this.audio.playStream(stream, PAN[d.to], { lagMs: Math.max(0, Date.now() - startedAt - 300), catchUp: true, minLagMs: 3000, whenBehind: true, adaptiveOptions: { upAt: 3, maxBoost: 0.3, cap: 1.5 } });
         })
         .catch((error) => this.emit({ type: 'note', text: `lecture du flux live impossible : ${error?.message ?? error}` }))
         .then(() => {
