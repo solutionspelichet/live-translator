@@ -42,6 +42,7 @@ export function engineOptions(settings) {
     elevenVoiceForAll: Boolean(settings.elevenVoiceForAll),
     mistralQuality: settings.mistralQuality === 'fast' ? 'fast' : 'best',
     lowBandwidth: Boolean(settings.lowBandwidth),
+    handsFreeRouting: settings.handsFreeRouting !== false,
     mistralTranslator: ['deepl', 'mistral'].includes(settings.mistralTranslator) ? settings.mistralTranslator : 'auto',
     doubaoVoiceKind: ['preset', 'auto'].includes(settings.doubaoVoiceKind) ? settings.doubaoVoiceKind : 'clone',
     doubaoVoices: sanitizeDoubaoVoices(settings.doubaoVoices),
@@ -100,6 +101,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   recentPairs: Object.freeze([]), // last language pairs used: [{A, B}], newest first
   prices: Object.freeze({}), // unit prices overriding the defaults of the usage counter
   mistralTranslator: 'auto', // Mistral live translation: 'auto' (Mistral, DeepL when Mistral refuses) | 'deepl' (always) | 'mistral' (never DeepL)
+  handsFreeRouting: true, // hands-free: the microphone goes to ONE session at a time (utils/liveRouter.js); false = both listen, filter on the texts
   lowBandwidth: false, // weak connection: nothing is sent while nobody speaks, lighter voices, more patience, no background calls
   mistralQuality: 'best', // Mistral live translation: 'best' (larger models first) | 'fast' (small models first)
   mistralAutoContext: true, // the translator finds the topic, names and terms of the conversation by itself
@@ -201,6 +203,7 @@ export function sanitizeSettings(raw) {
     voiceBySpeaker: typeof input.voiceBySpeaker === 'boolean' ? input.voiceBySpeaker : DEFAULT_SETTINGS.voiceBySpeaker,
     mistralTranslator: ['deepl', 'mistral'].includes(input.mistralTranslator) ? input.mistralTranslator : 'auto',
     lowBandwidth: typeof input.lowBandwidth === 'boolean' ? input.lowBandwidth : DEFAULT_SETTINGS.lowBandwidth,
+    handsFreeRouting: typeof input.handsFreeRouting === 'boolean' ? input.handsFreeRouting : DEFAULT_SETTINGS.handsFreeRouting,
     mistralQuality: input.mistralQuality === 'fast' ? 'fast' : 'best',
     mistralAutoContext: input.mistralAutoContext !== false,
     mistralGlossary: typeof input.mistralGlossary === 'string' ? input.mistralGlossary.slice(0, 600) : '',

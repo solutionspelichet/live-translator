@@ -16,7 +16,7 @@ import OpenAiLiveSession from './live/OpenAiLiveSession';
 import DoubaoLiveSession from './live/DoubaoLiveSession';
 import MistralLiveHub from './live/MistralLiveHub';
 import MistralLiveSession from './live/MistralLiveSession';
-import { DOUBAO_LIVE, GEMINI_LIVE, MISTRAL_LIVE } from './liveProfiles';
+import { DOUBAO_LIVE, GEMINI_LIVE, MISTRAL_LIVE, OPENAI_LIVE } from './liveProfiles';
 import TranslationEngine from './TranslationEngine';
 import MistralMemory from './MistralMemory';
 import UsageTracker from './UsageTracker';
@@ -42,6 +42,20 @@ function mistralFallbackVoice(languages, lowBandwidth = false) {
  * Wire the real services. `languages` e.g. { A: 'fr', B: 'en' }.
  * `strategy`: 'classic' (Deepgram → DeepL → ElevenLabs), 'openai' or 'gemini' (one live translation service).
  */
+/**
+ * The detector of the language of the SOUND (optional help, needs the Deepgram key): it knows ONE language of the pair, the first one
+ * `wanted` accepts that Deepgram can transcribe.
+ */
+const spotterFor = (profile, wanted = () => true) => ({ languages: pair, onLanguage, onNote, onTranscript }) => {
+  if (!env.deepgramKey) return null;
+  const key = [pair.A, pair.B].find((k) => wanted(profile.outputCode(k)) && getLanguage(k)?.deepgram);
+  const lang = key ? getLanguage(key) : null;
+  const code = key ? String(profile.outputCode(key) ?? '').split('-')[0] : '';
+  if (!lang?.deepgram || !code) return null;
+  const params = new URLSearchParams({ model: lang.deepgramModel ?? 'nova-3', language: lang.deepgram, encoding: 'linear16', sample_rate: String(profile.inputRate), channels: '1', interim_results: 'true', vad_events: 'true', endpointing: '300', utterance_end_ms: '1000' });
+  return new LanguageSpotter({ url: `${env.deepgramWsUrl}?${params}`, key: env.deepgramKey, code, onLanguage, onNote, onTranscript, timers: BackgroundTimers });
+};
+
 export default function createEngine(languages, options = {}, strategy = 'classic') {
   if (strategy === 'openai') {
     return new LiveTranslationEngine({
@@ -51,6 +65,8 @@ export default function createEngine(languages, options = {}, strategy = 'classi
       timers: BackgroundTimers,
       muteWhilePlaying: options.muteWhilePlaying,
       lowBandwidth: options.lowBandwidth,
+      routing: options.handsFreeRouting !== false,
+      createSpotter: spotterFor(OPENAI_LIVE), // optional: with a Deepgram key the change of speaker is seen sooner (OpenAI announces no language)
       createSession: (opts) => new OpenAiLiveSession({ ...opts, url: env.openaiLiveWsUrl, apiKey: env.openaiKey, timers: BackgroundTimers }),
     });
   }
@@ -63,6 +79,7 @@ export default function createEngine(languages, options = {}, strategy = 'classi
       profile: GEMINI_LIVE,
       muteWhilePlaying: options.muteWhilePlaying,
       lowBandwidth: options.lowBandwidth,
+      routing: options.handsFreeRouting !== false,
       createSession: (opts) => new GeminiLiveSession({ ...opts, voice: options.geminiVoice, model: options.geminiModel === 'old' ? GEMINI_MODELS.old : GEMINI_MODELS.new, url: env.geminiLiveWsUrl, apiKey: env.geminiKey, timers: BackgroundTimers }),
     });
   }
@@ -129,15 +146,8 @@ export default function createEngine(languages, options = {}, strategy = 'classi
       timers: BackgroundTimers,
       profile: DOUBAO_LIVE,
       // Language of the sound (optional help, needs the Deepgram key): the non-Chinese language of the pair is spotted.
-      createSpotter: ({ languages: pair, onLanguage, onNote, onTranscript }) => {
-        if (!env.deepgramKey) return null;
-        const key = [pair.A, pair.B].find((k) => !String(DOUBAO_LIVE.outputCode(k) ?? '').startsWith('zh'));
-        const lang = key ? getLanguage(key) : null;
-        const code = key ? String(DOUBAO_LIVE.outputCode(key) ?? '').split('-')[0] : '';
-        if (!lang?.deepgram || !code) return null;
-        const params = new URLSearchParams({ model: lang.deepgramModel ?? 'nova-3', language: lang.deepgram, encoding: 'linear16', sample_rate: '16000', channels: '1', interim_results: 'true', vad_events: 'true', endpointing: '300', utterance_end_ms: '1000' });
-        return new LanguageSpotter({ url: `${env.deepgramWsUrl}?${params}`, key: env.deepgramKey, code, onLanguage, onNote, onTranscript, timers: BackgroundTimers });
-      },
+      createSpotter: spotterFor(DOUBAO_LIVE, (code) => !String(code ?? '').startsWith('zh')),
+      routing: options.handsFreeRouting !== false,
       muteWhilePlaying: options.muteWhilePlaying,
       lowBandwidth: options.lowBandwidth,
       createSession: (opts) => {

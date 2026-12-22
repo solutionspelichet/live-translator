@@ -73,6 +73,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const [elevenVoiceForAll, setElevenVoiceForAll] = useState(settings.elevenVoiceForAll);
   const [mistralQuality, setMistralQuality] = useState(settings.mistralQuality);
   const [lowBandwidth, setLowBandwidth] = useState(settings.lowBandwidth);
+  const [handsFreeRouting, setHandsFreeRouting] = useState(settings.handsFreeRouting !== false);
   const [mistralTranslator, setMistralTranslator] = useState(settings.mistralTranslator);
   const [mistralGlossary, setMistralGlossary] = useState(settings.mistralGlossary);
   const [mistralAutoContext, setMistralAutoContext] = useState(settings.mistralAutoContext);
@@ -501,6 +502,17 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           </>
         )}
 
+        {['openai', 'gemini', 'doubao'].includes(strategy) && (
+          <>
+            <Text style={styles.label}>Mains libres : qui écoute</Text>
+            <Chip label="Un seul sens à la fois (nouveau)" on={handsFreeRouting} onPress={() => setHandsFreeRouting(true)} />
+            <Chip label="Les deux sens (ancien)" on={!handsFreeRouting} onPress={() => setHandsFreeRouting(false)} />
+            <Hint>
+              Un seul sens à la fois : le micro n'est envoyé qu'au sens qui traduit la langue parlée ; quand l'autre personne prend la parole, le début de sa phrase est renvoyé au bon sens. Évite que les deux langues soient lues. Avec Doubao il faut la clé Deepgram (détection de la langue) ; avec OpenAI elle est facultative mais rend le changement plus rapide. Les deux sens : l'ancien fonctionnement, à choisir si le nouveau pose problème.
+            </Hint>
+          </>
+        )}
+
         <Text style={styles.label}>Connexion faible débit</Text>
         <Chip label={lowBandwidth ? 'Mode faible débit activé' : 'Mode faible débit désactivé'} on={lowBandwidth} toggle onPress={() => setLowBandwidth((v) => !v)} />
         <Hint>
@@ -710,7 +722,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
             let saved;
             try {
               await saveKeys(values);
-              saved = await saveSettings({ ...settings, strategy, languages, background, micGain, voiceVolume, voiceSpeed, voiceCatchUp, input, micSource, micAgc, streamVoice, speed, muteWhilePlaying, outputMode: web ? 'stereo' : outputMode, elevenVoiceForAll, mistralQuality, mistralGlossary, mistralAutoContext, mistralTranslator, lowBandwidth, voiceBySpeaker, theme, uiLang, doubaoVoiceKind, doubaoVoices, mistralVoices, geminiVoice, geminiModel, recentPairs: rememberPair(settings.recentPairs, languages) });
+              saved = await saveSettings({ ...settings, strategy, languages, background, micGain, voiceVolume, voiceSpeed, voiceCatchUp, input, micSource, micAgc, streamVoice, speed, muteWhilePlaying, handsFreeRouting, outputMode: web ? 'stereo' : outputMode, elevenVoiceForAll, mistralQuality, mistralGlossary, mistralAutoContext, mistralTranslator, lowBandwidth, voiceBySpeaker, theme, uiLang, doubaoVoiceKind, doubaoVoices, mistralVoices, geminiVoice, geminiModel, recentPairs: rememberPair(settings.recentPairs, languages) });
             } catch (error) {
               Alert.alert(t('Enregistrement impossible'), String(error?.message ?? error));
             } finally {

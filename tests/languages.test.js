@@ -65,6 +65,7 @@ test('sanitizeSettings keeps valid values', () => {
     elevenVoiceForAll: false,
     mistralQuality: 'best',
     lowBandwidth: false,
+    handsFreeRouting: true,
     mistralTranslator: 'auto',
     mistralAutoContext: true,
     mistralGlossary: '',
