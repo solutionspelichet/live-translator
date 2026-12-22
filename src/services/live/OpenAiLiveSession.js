@@ -50,7 +50,10 @@ export default class OpenAiLiveSession {
   }
 
   connect() {
-    if (this.dead) return;
+    // A reconnection that was waiting when the turn ended (close / abort) must not open a socket nobody will close.
+    if (this.dead || this.closing) return;
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     let ws;
     try {
       // React Native's WebSocket accepts a non-standard third argument with the headers.
@@ -59,7 +62,7 @@ export default class OpenAiLiveSession {
         webProtocols: ['realtime', `openai-insecure-api-key.${this.apiKey}`], // a browser cannot send headers: OpenAI takes the key as a sub-protocol
       });
     } catch (error) {
-      return this.lost(String(error?.message ?? error));
+      return this.lost(String(error?.message ?? error).replace(this.apiKey ?? '', '…'));
     }
     this.ws = ws;
     ws.onopen = () => {
@@ -157,11 +160,31 @@ export default class OpenAiLiveSession {
     this.send({ type: 'session.input_audio_buffer.append', audio: base64Pcm16 });
   }
 
+  /** Replace a connection that stays open but answers nothing (the engine sees a voice in the microphone and no text coming back). */
+  restart(reason = 'session muette') {
+    if (this.dead || this.closing) return false;
+    this.onNote?.(`OpenAI live : ${reason} → nouvelle connexion`);
+    const old = this.ws;
+    this.ws = null; // its close is not a loss to reconnect from
+    this.ready = false;
+    try {
+      old?.close();
+    } catch {}
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.connect();
+    return true;
+  }
+
   lost(reason) {
     if (this.dead || this.closing) return;
     if (++this.attempts > MAX_ATTEMPTS) return this.fail(new ApiError('OpenAI', 0, `connexion perdue (${reason})`));
     this.setStatus(`reconnecting (${reason || 'perdue'})`);
-    this.timers.setTimeout(() => this.connect(), Math.min(5000, 300 * this.attempts));
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = this.timers.setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, Math.min(5000, 300 * this.attempts));
   }
 
   fail(error) {
@@ -193,6 +216,8 @@ export default class OpenAiLiveSession {
 
   finishClose() {
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.setStatus('closed');
     try {
       this.ws?.close();
@@ -205,6 +230,8 @@ export default class OpenAiLiveSession {
     this.closing = true;
     this.pending = [];
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     const ws = this.ws;
     this.ws = null;
     try {

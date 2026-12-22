@@ -1,5 +1,6 @@
 import { getLanguage, PAN, SIDE } from '../config/languages.js';
-import LiveGate, { scriptOf, toLiveAudio } from '../utils/live.js';
+import LiveGate, { latinLanguageOf, scriptOf, tailText, toLiveAudio, transcriptMatch } from '../utils/live.js';
+import LiveRouter, { clearScript, RouteGate } from '../utils/liveRouter.js';
 import SendGate from '../utils/sendGate.js';
 import { micProblem } from '../utils/micHealth.js';
 import { OPENAI_LIVE } from './liveProfiles.js';
@@ -12,11 +13,18 @@ import { AUTO, STATE } from './TranslationEngine.js';
 const SILENCE_LEVEL = 0.02;
 // Continuous speech never leaves a gap: cut a history segment (and a journal line) every so many translated characters.
 const SEGMENT_MAX_CHARS = 220;
+// A microphone restart that never answers must not block the stall monitor for the rest of the turn.
+const MIC_RESTART_TIMEOUT_MS = 5000;
 
 const excerpt = (text) => (text.length <= 100 ? text : `${text.slice(0, 50)} … ${text.slice(-50)}`);
 const clock = (ms) => (ms ? new Date(ms).toTimeString().slice(0, 8) + '.' + String(ms % 1000).padStart(3, '0') : '—');
 
 const other = (side) => (side === SIDE.A ? SIDE.B : SIDE.A);
+// « cmn-Hans-CN », « zh-CN », « yue » → zh ; « en-US » → en
+const langBase = (code) => {
+  const base = String(code ?? '').toLowerCase().split(/[-_]/)[0];
+  return base === 'cmn' || base === 'yue' ? 'zh' : base;
+};
 
 /**
  * "Live" strategy: ONE service turns speech into translated speech (OpenAI `gpt-realtime-translate` or Gemini Live Translate) instead of the
@@ -37,9 +45,13 @@ const other = (side) => (side === SIDE.A ? SIDE.B : SIDE.A);
  * @param {{playStream(stream, pan): Promise<void>, stopAll(): void}} deps.audio
  * @param {(opts) => {connect(), sendAudio(b64), close(): Promise<void>, abort(), status}} deps.createSession
  */
+const LOOP_WINDOW_MS = 45000;
+/** Words only (no case, spaces or punctuation): the same passage said again compares equal. */
+const loopKey = (text) => String(text ?? '').toLowerCase().replace(/[\s\p{P}]+/gu, '');
+
 export default class LiveTranslationEngine {
-  constructor({ languages, mic, audio, createSession, profile = OPENAI_LIVE, timers = defaultTimers, idleStopMs = 300000, stallMs = 3000, noAudioMs = 1500, muteWhilePlaying = false, burstGapMs = 1500, tailMs = 200, gate = {}, lowBandwidth = false, sendGateOptions = {}, createSpotter = null }) {
-    Object.assign(this, { createSpotter, lowBandwidth, sendGateOptions, languages, mic, audio, createSession, profile, timers, idleStopMs, stallMs, noAudioMs, muteWhilePlaying, burstGapMs, tailMs, gateOptions: gate });
+  constructor({ languages, mic, audio, createSession, profile = OPENAI_LIVE, timers = defaultTimers, idleStopMs = 300000, stallMs = 3000, noAudioMs = 1500, muteWhilePlaying = false, burstGapMs = 1500, tailMs = 200, gate = {}, lowBandwidth = false, sendGateOptions = {}, createSpotter = null, routing = false, router = {} }) {
+    Object.assign(this, { routing, routerOptions: router, createSpotter, lowBandwidth, sendGateOptions, languages, mic, audio, createSession, profile, timers, idleStopMs, stallMs, noAudioMs, muteWhilePlaying, burstGapMs, tailMs, gateOptions: gate });
     this.autoStop = true; // not used here (the service has no turn detection); the screen sets it
     this.state = STATE.IDLE;
     this.listeners = new Set();
@@ -127,10 +139,12 @@ export default class LiveTranslationEngine {
 
     const turn = {
       id,
+      startedAt: Date.now(),
       side,
       auto,
       live: false,
       ended: false,
+      closed: false, // its sessions are closed (or cancelled): what they still send is ignored
       streams: new Set(),
       quietUntil: 0,
       quietUntilSpeaker: 0,
@@ -141,22 +155,52 @@ export default class LiveTranslationEngine {
     this.speakerCount = 0;
     this.setState(STATE.STARTING);
     // Where the voices go is not obvious from the rest of the journal: say it at every start.
-    this.emit({ type: 'note', text: `sortie audio : ${this.audio.outputMode === 'split' ? 'casque + haut-parleur (moi dans le casque, l\'autre sur le haut-parleur)' : 'casque stéréo (A à gauche, B à droite)'}${this.audio.speaker && !this.audio.speaker.available ? ' · haut-parleur natif indisponible' : ''}` });
+    this.emit({ type: 'note', text: `sortie audio : ${this.audio.outputMode === 'split' ? 'casque + haut-parleur (moi dans le casque, l\'autre sur le haut-parleur)' : 'casque stéréo (A à gauche, B à droite)'} · voix ×${Number(this.audio.voiceSpeed ?? 1).toFixed(2)}, volume ×${this.audio.voiceVolume ?? '?'}, pas de rattrapage avec ce service${this.audio.speaker && !this.audio.speaker.available ? ' · haut-parleur natif indisponible' : ''}` });
+
+    const wantRouting = auto && this.routing && this.profile.gate && !this.profile.usage.shared;
+    // Language of the sound, spotted apart (Doubao): every gate gets it like the language a service announces.
+    if (this.createSpotter && (this.profile.ownTranscript || wantRouting)) {
+      // A help only: if it cannot even start, the turn goes on without it (it must not stay on « Préparation… »).
+      try {
+        turn.spotter = this.createSpotter({ languages: this.languages, onLanguage: (code, strong) => this.onSpokenLanguage(turn, code, strong), onTranscript: (text, final) => this.onSpotterText(turn, text, final), onNote: (text) => this.emit({ type: 'note', text }) }) ?? null;
+        turn.spotter?.connect();
+      } catch (error) {
+        try {
+          turn.spotter?.abort();
+        } catch {}
+        turn.spotter = null;
+        this.emit({ type: 'note', text: `détection de la langue sur le son impossible à démarrer (${error?.message ?? error}) : le tour continue sans elle` });
+      }
+    }
+
+    // Hands-free: the microphone goes to ONE session at a time (utils/liveRouter.js). A service whose sessions cannot tell the language
+    // themselves (Doubao: one fixed language each) needs the detector for it; without it, the previous way (both listen, a filter on the texts).
+    if (wantRouting && (!this.profile.ownTranscript || turn.spotter)) turn.router = new LiveRouter(this.routerOptions);
+    if (auto && this.profile.gate) this.emit({ type: 'note', text: turn.router ? `mains libres : aiguillage en amont — le micro est envoyé à un seul sens à la fois, selon la langue parlée${turn.spotter ? ' (détecteur Deepgram « ' + turn.spotter.code + ' » en appui)' : ''}` : `mains libres : les deux sens écoutent, filtre sur les textes${wantRouting ? ' (aiguillage impossible sans le détecteur de langue : clé Deepgram absente)' : ''}` });
 
     for (const [index, [from, to]] of pairs.entries()) {
       const d = { from, to, transcriber: index === 0, gate: null, inText: '', outText: '', stream: null, timer: null, rate: 24000, session: null, stats: { audio: 0, loud: 0, inChars: 0, outChars: 0 }, delays: [] };
       const label = `${from}→${to}`;
+      const baseOf = (k) => langBase(this.profile.outputCode(this.languages[k]));
+      // whose transcript says what was really said (Doubao: only the session of the anchor language, Chinese else English)
+      d.faithful = !this.profile.ownTranscript || baseOf(from) === ([baseOf(from), baseOf(to)].includes('zh') ? 'zh' : 'en');
       d.session = this.createSession({
         target: this.profile.outputCode(this.languages[to]),
         source: this.profile.outputCode(this.languages[from]), // services whose source language is fixed per session (Doubao)
         // The speech is the same for both directions: ONE transcription of it (shared below) is enough, and it is what lets
         // the gate tell a translation from a repetition (without it both directions were played).
-        transcribeInput: index === 0,
+        transcribeInput: index === 0 || Boolean(turn.router), // routed: each session writes what IT hears (only one hears the speech)
         onAudio: (samples, rate) => this.onAudio(turn, d, samples, rate),
         onInputText: (text) => this.onText(turn, d, 'in', text),
         onOutputText: (text) => this.onText(turn, d, 'out', text),
-        onInputLanguage: (code) => this.onSpokenLanguage(turn, code),
-        onStatus: (status) => status !== 'connecting' && this.emit({ type: 'note', text: `${this.profile.label} ${label} : ${status}` }),
+        onInputLanguage: (code) => this.onSpokenLanguage(turn, code, false, d),
+        onStatus: (status) => {
+          d.status = status;
+          this.checkHealth(turn);
+          if (status === 'connecting') return;
+          if (status === 'open') d.openedAt = Date.now();
+          this.emit({ type: 'note', text: `${this.profile.label} ${label} : ${status}` });
+        },
         onNote: (text) => this.emit({ type: 'note', text }),
         onWarning: (text) => this.emit({ type: 'warning', text }), // something to tell the user, without stopping the turn
         onTiming: (ms) => d.delays.push(ms), // pipelines that know how long a sentence took (Mistral): shown in the history
@@ -165,7 +209,8 @@ export default class LiveTranslationEngine {
       });
       // `ownTranscript` services (Doubao) hear ONE fixed language per session and give each session its own transcript, so the
       // gate also works in tap mode: with the phone's speaker (no earphones) the translated voice goes back into the mic.
-      if ((auto || this.profile.ownTranscript) && this.profile.gate) {
+      if (turn.router) d.gate = new RouteGate({ routed: index === turn.router.current, pauseMs: this.profile.drainPauseMs ?? 700, streaming: !this.profile.drainPauseMs, router: turn.router, lags: (turn.voiceLags ??= []) });
+      else if ((auto || this.profile.ownTranscript) && this.profile.gate) {
         // Nothing to compare with (the source transcript can be sparse or wrong): a direction is silenced only when its sibling
         // was chosen on EVIDENCE as the real one. Otherwise both speak: in the intended use (two people, one earbud each) the
         // repetition only reaches the speaker's own ear, while a wrong silence kills the translation for the listener.
@@ -202,18 +247,13 @@ export default class LiveTranslationEngine {
       turn.dirs.push(d);
       d.session.connect();
     }
-    // Language of the sound, spotted apart (Doubao): every gate gets it like the language a service announces.
-    if (this.createSpotter && this.profile.ownTranscript) {
-      turn.spotter = this.createSpotter({ languages: this.languages, onLanguage: (code) => this.onSpokenLanguage(turn, code), onNote: (text) => this.emit({ type: 'note', text }) }) ?? null;
-      turn.spotter?.connect();
-    }
-
     const onChunk = ({ pcm16, sampleRate, level }) => {
       if (this.turnId !== id) return;
       if (!turn.live) {
         turn.live = true;
         this.setState(STATE.LISTENING);
         this.armIdleStop(turn);
+        this.watchSessions(turn);
         this.armStallMonitor(turn, onChunk);
       }
       // Optional echo guard: silence instead of the microphone while our own voice plays.
@@ -230,12 +270,36 @@ export default class LiveTranslationEngine {
           this.emit({ type: 'note', text: 'option « couper le micro pendant la voix traduite » active : pendant la lecture, ce qui est dit n\'est PAS envoyé au service' });
         }
       }
+      if (level > 0.1 && !silent) {
+        (turn.voiced ??= []).push(Date.now()); // the microphone really heard a voice (see watchSessions)
+        if (turn.voiced.length > 400) turn.voiced.shift();
+      }
       const audio = toLiveAudio(pcm16, sampleRate, { silence: silent, rate: this.profile.inputRate });
       // Low bandwidth: nothing is sent while nobody speaks (a short hangover, a pre-roll and a keep-alive excepted).
       if (this.lowBandwidth && !turn.sendGate) turn.sendGate = new SendGate(this.sendGateOptions);
       const toSend = turn.sendGate ? turn.sendGate.step(audio, () => toLiveAudio(pcm16, sampleRate, { silence: true, rate: this.profile.inputRate }), level) : [audio];
+      // The detector the routing relies on is gone (Doubao): nothing tells the language any more. Both sessions listen again and both
+      // voices are played — a repetition in one ear rather than a person who is no longer translated.
+      if (turn.router && !turn.router.broadcast && this.profile.ownTranscript && turn.spotter?.dead) {
+        turn.router.broadcast = true;
+        for (const d of turn.dirs) d.gate.route();
+        this.emit({ type: 'note', text: 'aiguillage : le détecteur de langue est arrêté → les deux sens écoutent et parlent de nouveau (une répétition est possible)' });
+      }
+      if (turn.router) this.pollHeld(turn);
+      if (Date.now() - (turn.healthAt ?? 0) >= 1000) this.checkHealth(turn);
+      let quiet = null;
       for (const piece of toSend) {
-        for (const d of turn.dirs) d.session.sendAudio(piece);
+        if (turn.router && !turn.router.broadcast) {
+          const r = turn.router;
+          const to = r.push(piece, silent ? 0 : level, Date.now(), (pcm16.byteLength / 2 / sampleRate) * 1000);
+          if (r.utterStartAt !== turn.lagSeen) {
+            // a sentence begins after a long silence: the session owes nothing, its next voice measures its delay
+            turn.lagSeen = r.utterStartAt;
+            turn.dirs[to].lagRef = r.prevVoiceEndAt == null || r.utterStartAt - r.prevVoiceEndAt >= 2500 ? r.utterStartAt : null;
+          }
+          quiet ??= toLiveAudio(pcm16, sampleRate, { silence: true, rate: this.profile.inputRate });
+          turn.dirs.forEach((d, i) => d.session.sendAudio(i === to ? piece : quiet));
+        } else for (const d of turn.dirs) d.session.sendAudio(piece);
         turn.spotter?.sendAudio(piece);
       }
       // The service bills the audio it receives, per session.
@@ -286,23 +350,173 @@ export default class LiveTranslationEngine {
   }
 
   /** The service tells which language the speaker uses: every direction's gate knows it (a direction that outputs it only repeats). */
-  onSpokenLanguage(turn, code) {
-    if (this.turnId !== turn.id) return;
-    for (const x of turn.dirs) x.gate?.spoken(code);
+  /** The turn whose sessions call back is still the current one, and its sessions are not closed (late events are ignored). */
+  alive(turn) {
+    return this.turnId === turn.id && !turn.closed;
+  }
+
+  onSpokenLanguage(turn, code, strong = false, d = null) {
+    if (!this.alive(turn)) return;
+    for (const x of turn.dirs) x.gate?.spoken(code, Date.now(), turn.spotter?.code, strong);
+    if (!turn.router || turn.router.broadcast) return;
+    // Which direction translates FROM the language spoken? `code` null: « not the language the detector knows », so the other one.
+    const from = (x) => langBase(this.profile.outputCode(this.languages[x.from]));
+    const said = code ? langBase(code) : null;
+    const spotted = langBase(turn.spotter?.code);
+    const index = said ? turn.dirs.findIndex((x) => from(x) === said) : spotted ? turn.dirs.findIndex((x) => from(x) !== spotted) : -1;
+    if (index < 0) return; // a third language: the route stays
+    const why = d ? `le service annonce « ${said} »` : said ? `le détecteur entend « ${said} »` : `le détecteur n'entend pas « ${spotted} »`;
+    this.applyRoute(turn, turn.router.evidence(index, Date.now(), { sure: Boolean(said) || strong, from: d ? turn.dirs.indexOf(d) : null }), why);
+    this.pollHeld(turn);
+  }
+
+  /**
+   * What the user must know while the turn goes on, in a few words (null: all is well). It was only written in the journal: a
+   * connection being replaced or a voice 8 s behind looked like an app that had stopped working.
+   */
+  checkHealth(turn) {
+    if (this.turnId !== turn.id || turn.closed) return;
+    turn.healthAt = Date.now();
+    const behind = Math.max(0, ...[...turn.streams].map((s) => s.waiting ?? 0));
+    const vars = { s: Math.round(behind) };
+    let text = null;
+    if (turn.dirs.some((d) => /^reconnecting/.test(d.status ?? ''))) text = 'Reconnexion au service…';
+    else if (behind >= 4) text = 'Voix en retard de {s} s';
+    else if (turn.router?.broadcast) text = 'Détection de langue arrêtée : une répétition est possible';
+    const key = text ? `${text}${text.includes('{s}') ? vars.s : ''}` : null;
+    if (key === (turn.health ?? null)) return;
+    turn.health = key;
+    this.emit({ type: 'health', text, vars });
+  }
+
+  /** Voice that waited for the language of its sentence to be known (RouteGate.unconfirmed): played as soon as it is. */
+  pollHeld(turn) {
+    for (const d of turn.dirs) {
+      const ready = d.gate?.poll?.() ?? [];
+      if (!ready.length) continue;
+      ready.forEach((samples) => this.play(turn, d, samples));
+      this.armBurst(turn, d);
+    }
+  }
+
+  /** What the session that listens wrote is in the OTHER language (the script of its target, or its function words): the speaker changed. */
+  textEvidence(turn, d) {
+    if (!turn.router || turn.router.broadcast || !d.faithful || turn.dirs[turn.router.current] !== d) return;
+    const index = turn.dirs.indexOf(d);
+    const [from, to] = [d.from, d.to].map((k) => this.profile.outputCode(this.languages[k]));
+    // Only what was written since the sentence being said began: the words of the previous one say nothing about who speaks now.
+    // The transcript is late (0.5 s, sometimes 1.5 s): what arrives right after a sentence begins still describes the previous one.
+    const begun = turn.router.utterStartAt;
+    const r = turn.router;
+    if (begun != null && turn.textLagOf !== begun && r.switchedAt < begun && (r.prevVoiceEndAt == null || begun - r.prevVoiceEndAt >= 3000)) {
+      // the first words after a long silence: how late this service writes (measured, not assumed)
+      turn.textLagOf = begun;
+      const lag = Date.now() - begun;
+      if (lag >= 150 && lag <= 5000) {
+        (turn.textLags ??= []).push(lag);
+        if (turn.textLags.length > 5) turn.textLags.shift();
+      }
+    }
+    const lags = [...(turn.textLags ?? [])].sort((a, b) => a - b);
+    const late = Math.max(400, 0.8 * (lags[Math.floor(lags.length / 2)] ?? 0));
+    const written = d.gate.reference(Date.now(), begun == null ? 5000 : Math.min(5000, Date.now() - begun - late));
+    if (!written.trim()) return;
+    let sure = false;
+    let why = '';
+    if (scriptOf(from) && scriptOf(to) && scriptOf(from) !== scriptOf(to)) {
+      const script = clearScript(tailText(written, 5));
+      if (script && script === scriptOf(from)) turn.router.evidence(index, Date.now(), { from: index }); // its own language: confirmed
+      if (script !== scriptOf(to)) return this.pollHeld(turn);
+      sure = script === 'cjk'; // a few Latin words in a row can be names inside Chinese: two hints are needed
+      why = `le texte entendu est écrit en ${script === 'cjk' ? 'caractères non latins' : 'lettres latines'}`;
+    } else {
+      const lang = latinLanguageOf(tailText(written, 8));
+      if (lang && lang === langBase(from)) turn.router.evidence(index, Date.now(), { from: index });
+      if (!lang || lang !== langBase(to)) return this.pollHeld(turn);
+      why = `les derniers mots entendus sont en « ${lang} »`;
+    }
+    this.applyRoute(turn, turn.router.evidence(1 - index, Date.now(), { sure, from: index }), why);
+    this.pollHeld(turn);
+  }
+
+  /** The route changed: the start of the sentence goes to the right session, the one we leave only finishes what it owes. */
+  applyRoute(turn, change, why) {
+    if (!change) return;
+    const now = Date.now();
+    const [left, next] = [turn.dirs[change.from], turn.dirs[change.to]];
+    for (const piece of change.replay) next.session.sendAudio(piece);
+    // what the direction we leave translated so far is a passage of its own (kept in the history as read)
+    if (left.outText.trim() && left.gate.playing) this.emitSegment(turn, left, true);
+    left.gate.unroute(now, { legitUntil: change.legitUntil, since: change.since });
+    left.lagRef = null;
+    next.lagRef = change.replayMs && (next.gate.lastOutAt == null || now - next.gate.lastOutAt >= 2500) ? now : null;
+    next.gate.route(now);
+    if (change.replayMs) this.recordUsage({ [this.profile.usage.send]: change.replayMs / 1000 });
+    this.emit({ type: 'note', text: `aiguillage : le micro passe de ${left.from}→${left.to} à ${next.from}→${next.to} (${why})${change.replayMs ? ` · ${(change.replayMs / 1000).toFixed(1)} s de parole renvoyées au bon sens` : ''}${left.gate.dropped ? ` · ${left.gate.dropped} morceaux de voix retenus puis écartés (répétition)` : ''} · ${left.from}→${left.to} : ${left.gate.why}` });
+    this.render(next);
+  }
+
+  /**
+   * The detector wrote words (it knows only the spotted language). When the session that starts from that language wrote nearly the same
+   * words, that language IS spoken; when it wrote something else (a made-up text from foreign speech), it is NOT. Decides where the
+   * confidence of the detector alone could not (« not French » flickers on quiet French, nothing is said on a short sentence).
+   */
+  onSpotterText(turn, text, final) {
+    if (!this.alive(turn)) return;
+    const code = turn.spotter?.code;
+    if (!code) return;
+    const now = Date.now();
+    const log = (turn.spotLog ??= []);
+    if (final) {
+      log.push({ at: now, text });
+      turn.spotFresh = true; // a new final text: the verdict may be told again (see checkSpotted)
+    } else turn.spotInterim = { at: now, text };
+    while (log.length && log[0].at < now - 12000) log.shift();
+    for (const x of turn.dirs) x.gate?.detected(text, final, now);
+    this.checkSpotted(turn, now);
+  }
+
+  checkSpotted(turn, now = Date.now()) {
+    const code = turn.spotter?.code;
+    const own = turn.dirs.find((x) => String(this.profile.outputCode(this.languages[x.from]) ?? '').split('-')[0] === code);
+    if (!own?.gate || !turn.spotLog) return;
+    // routed: a session that is not listening wrote nothing to compare the detector's words with
+    if (turn.router && !turn.router.broadcast && turn.dirs[turn.router.current] !== own) return;
+    const detected = [...turn.spotLog.filter((e) => e.at >= now - 8000).map((e) => e.text), turn.spotInterim && turn.spotInterim.at >= now - 3000 ? turn.spotInterim.text : ''].join(' ');
+    const written = own.gate.reference(now, 8000);
+    const ratio = transcriptMatch(detected, written);
+    if (ratio === null) return;
+    const verdict = ratio >= 0.5 ? code : ratio <= 0.2 ? null : undefined;
+    if (verdict === undefined) return;
+    const changed = turn.textVerdict !== verdict;
+    if (changed) {
+      turn.textVerdict = verdict;
+      this.emit({ type: 'note', text: `langue du son d'après le texte : ${verdict ?? 'autre que ' + code} (le détecteur et la session « ${code} » ${verdict ? 'ont écrit les mêmes mots' : 'ont écrit des mots différents'}, ${Math.round(ratio * 100)} %)` });
+    }
+    // The same verdict is told again only on new evidence (a final text of the detector): re-telling it at every event re-stamped an
+    // 8 s old verdict with « now », and the previous speaker's language stayed fresh after the other one had started.
+    if (!changed && !turn.spotFresh) return;
+    turn.spotFresh = false;
+    this.onSpokenLanguage(turn, verdict, verdict === null);
   }
 
   onText(turn, d, kind, delta) {
-    if (this.turnId !== turn.id) return;
+    if (!this.alive(turn)) return;
+    (d.events ??= []).push(Date.now()); // when this direction last heard / said something (see watchSessions)
+    if (d.events.length > 40) d.events.shift();
     // ONE session transcribes the speech and shares it; a service that sends its transcript anyway (Gemini does, from every
     // session) must not be counted twice: the history and the gate would get every piece doubled.
-    if (kind === 'in' && this.profile.ownTranscript) {
+    if (kind === 'in' && (this.profile.ownTranscript || turn.router)) {
       // This session's own transcript of what IT heard (not shared: another session hears another language).
       d.stats.inChars += delta.length;
       this.armIdleStop(turn);
       d.inText += delta;
+      if (turn.spotter) this.checkSpotted(turn);
+      for (const x of turn.dirs) if (x !== d) x.gate?.hearSibling?.(delta); // every text counts for « Chinese is spoken right now »
       if (d.gate?.faithful !== false) for (const x of turn.dirs) if (x !== d) x.gate?.hear(delta); // only a faithful transcript tells the language spoken
       const released = d.gate ? d.gate.text('in', delta) : [];
       released.forEach((samples) => this.play(turn, d, samples));
+      this.textEvidence(turn, d);
       this.armBurst(turn, d);
       this.render(d);
       return;
@@ -323,6 +537,7 @@ export default class LiveTranslationEngine {
     }
     d.firstOutAt ??= Date.now();
     d.outText += delta;
+    if (this.checkLoop(turn, d)) return;
     // a translation exists: the transcript this session wrote is a real one (see LiveGate.confirmPeer)
     if (this.profile.ownTranscript && d.gate?.faithful !== false && delta.trim()) for (const x of turn.dirs) if (x !== d) x.gate?.confirmPeer?.();
     const released = d.gate ? d.gate.text('out', delta) : [];
@@ -334,7 +549,8 @@ export default class LiveTranslationEngine {
   }
 
   onAudio(turn, d, samples, rate) {
-    if (this.turnId !== turn.id) return;
+    if (!this.alive(turn)) return;
+    if (d.looping) return this.armBurst(turn, d); // the service is saying the previous passage again: nothing of it is played
     d.rate = rate;
     d.stats.audio++;
     if (this.profile.usage.receive) this.recordUsage({ [this.profile.usage.receive]: samples.length / rate });
@@ -345,6 +561,12 @@ export default class LiveTranslationEngine {
       return;
     }
     d.stats.loud++;
+    // Routed: how long this service takes between the start of a sentence and the first voice of its translation (see RouteGate.unroute).
+    // `lagRef` is set when a sentence reaches a session that owed nothing: this voice can only be its answer.
+    if (d.lagRef != null) {
+      d.gate?.noteLag?.(Date.now() - d.lagRef);
+      d.lagRef = null;
+    }
     d.firstAudioAt ??= Date.now();
     const chunks = d.gate ? d.gate.audio(samples) : [samples];
     chunks.forEach((chunk) => this.play(turn, d, chunk));
@@ -359,7 +581,6 @@ export default class LiveTranslationEngine {
   }
 
   play(turn, d, samples) {
-    turn.lastReal = d.from;
     if (!d.stream) {
       const stream = new TtsStream();
       stream.sampleRate = d.rate;
@@ -367,6 +588,7 @@ export default class LiveTranslationEngine {
       d.stream = stream;
       turn.streams.add(stream);
       this.playingCount++;
+      const startedAt = Date.now(); // the burst begins here: a wait before its voice can start means the voice is behind
       const toSpeaker = this.audio.routeOf?.(PAN[d.to]) === 'speaker';
       if (toSpeaker) this.speakerCount++;
       // In order PER DIRECTION (the next burst of this ear waits for this one); the two ears play independently.
@@ -375,22 +597,30 @@ export default class LiveTranslationEngine {
           if (this.turnId !== turn.id) return null;
           const state = this.audio.ctx?.state;
           if (state && state !== 'running') {
-            // The audio engine of the phone can be suspended (another app took the sound): wake it up, and say so.
+            // The audio engine of the phone can be suspended (another app took the sound): wake it up, WAIT until it really runs
+            // (a voice started on a suspended engine is silent or garbled), and say what came out of it.
             this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} : moteur audio « ${state} » → réveil` });
             try {
-              await this.audio.ctx.resume?.();
-            } catch {}
+              const after = this.audio.ensureRunning ? await this.audio.ensureRunning() : (await this.audio.ctx.resume?.(), this.audio.ctx?.state);
+              if (after !== 'running') this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} : moteur audio après le réveil : ${after}` });
+            } catch (error) {
+              this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} : réveil du moteur audio impossible (${error?.message ?? error})` });
+            }
           }
-          this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} démarrée sur ${toSpeaker ? 'le haut-parleur' : 'le casque'}${toSpeaker ? '' : ` (moteur audio : ${this.audio.ctx?.state ?? '?'})`}` });
+          this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} démarrée sur ${toSpeaker ? 'le haut-parleur' : 'le casque'}${toSpeaker ? '' : ` (moteur audio : ${this.audio.ctx?.state ?? '?'})`}${Date.now() - startedAt > 1500 ? ` · en attente depuis ${((Date.now() - startedAt) / 1000).toFixed(1)} s` : ''}` });
           if (toSpeaker && this.profile.muteOnSpeaker && !turn.speakerMuteNoted) {
             turn.speakerMuteNoted = true;
             this.emit({ type: 'note', text: 'haut-parleur : le micro est coupé pendant sa lecture (évite que le téléphone se réécoute)' });
           }
-          return this.audio.playStream(stream, PAN[d.to]);
+          // lagMs: how long this burst waited for the previous one. The audio piled up meanwhile is what the catch-up can speed through
+          // (it only speeds up while audio is waiting, so it never runs the voice dry)
+          // A burst that waited more than 3 s behind the previous one (a long speech: the translated voice lasts longer than the speech and
+          // the queue only grows — 22 s behind after a minute and a half) is read up to ×1.3 faster until the voice is back on time.
+          return this.audio.playStream(stream, PAN[d.to], { lagMs: Math.max(0, Date.now() - startedAt - 300), catchUp: true, minLagMs: 3000, whenBehind: true, adaptiveOptions: { upAt: 3, maxBoost: 0.3, cap: 1.5 } });
         })
         .catch((error) => this.emit({ type: 'note', text: `lecture du flux live impossible : ${error?.message ?? error}` }))
         .then(() => {
-          this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} terminée : ${(stream.pushed / stream.sampleRate).toFixed(1)} s de voix reçues` });
+          this.emit({ type: 'note', text: `lecture ${d.from}→${d.to} terminée : ${(stream.pushed / stream.sampleRate).toFixed(1)} s de voix reçues${stream.maxWaiting != null ? ` · réserve de voix max ${stream.maxWaiting.toFixed(1)} s` : ''}${stream.maxSpeed > 1.02 ? ` · accélérée jusqu'à ×${stream.maxSpeed.toFixed(2)}` : ''}` });
           turn.streams.delete(stream);
           this.playingCount = Math.max(0, this.playingCount - 1);
           turn.quietUntil = Date.now() + 600;
@@ -423,11 +653,48 @@ export default class LiveTranslationEngine {
     d.gate?.reset();
   }
 
+  /**
+   * Gemini 4 got stuck in a meeting: after the speaker switched language it said the SAME passage (same words heard, same translation,
+   * same 5.8 s of voice) every 10 s, three times, instead of translating what was said. A passage that repeats the previous one of this
+   * direction word for word (long enough not to be a real « yes, yes »), within 45 s, is that loop: its voice is cut and the session is
+   * replaced by a fresh one.
+   */
+  checkLoop(turn, d) {
+    if (d.looping) return true;
+    const last = d.lastPassage;
+    if (!last || Date.now() - last.at > LOOP_WINDOW_MS) return false;
+    const heard = loopKey(d.inText);
+    const said = loopKey(d.outText);
+    if (heard.length < 20 || said.length < 15) return false;
+    if (!last.heard.startsWith(heard) || !last.said.startsWith(said)) return false;
+    d.looping = true;
+    d.stream?.abort();
+    d.stream = null;
+    this.emit({ type: 'note', text: `${this.profile.label} ${d.from}→${d.to} : le service répète le passage précédent mot pour mot (boucle) → son coupé, session remplacée` });
+    if (typeof d.session?.restart === 'function') d.session.restart('boucle : le même passage répété');
+    return true;
+  }
+
   /** The words of the current passage go to the history and the journal; the voice carries on (no gap needed). */
   emitSegment(turn, d, soft = false) {
+    if (d.looping) {
+      if (!soft) {
+        this.emit({ type: 'note', text: `passage ${d.from}→${d.to} non lu (répétition du passage précédent par le service) : « ${excerpt(d.inText.trim())} »` });
+        d.gate?.trace.splice(0);
+        d.lastPassage.at = Date.now(); // a loop goes on: the next turn of it is caught too
+        d.looping = false;
+        d.delays = [];
+        d.inText = '';
+        d.outText = '';
+        d.firstOutAt = null;
+        d.firstAudioAt = null;
+      }
+      return;
+    }
     const real = !d.gate || d.gate.playing;
     const source = d.inText.trim();
     const translated = d.outText.trim();
+    if (!soft && source && translated) d.lastPassage = { heard: loopKey(source), said: loopKey(translated), at: Date.now() };
     if ((source || translated) && (real || !soft)) {
       this.emit({
         type: 'note',
@@ -464,8 +731,60 @@ export default class LiveTranslationEngine {
 
   syncState(turn) {
     if (!turn.ended || this.turnId !== turn.id) return;
+    if (turn.closed && this.state === STATE.IDLE) return; // the turn is over: nothing brings it back out of rest
     const next = this.playingCount > 0 ? STATE.SPEAKING : STATE.PROCESSING;
     if (this.state !== next) this.setState(next);
+  }
+
+  /**
+   * A Doubao session can go mute (the service keeps the socket open but answers nothing) while the other direction still hears the
+   * speech: the English translation was missing for 40 s in a meeting. When one direction got no text for 15 s while its sibling got
+   * at least 4, the mute session is replaced (at most once every 30 s).
+   */
+  watchSessions(turn) {
+    if (!(this.profile.ownTranscript || turn.router) || turn.sessionWatch) return;
+    const WINDOW = this.watchWindowMs ?? 9000;
+    const MIN_VOICED = this.watchMinVoiced ?? 30; // microphone chunks (100 ms each) with a voice: 3 s
+    turn.sessionWatch = this.timers.setInterval(() => {
+      if (this.turnId !== turn.id) return;
+      const now = Date.now();
+      const count = (x) => (x.events ?? []).filter((t) => now - t <= WINDOW).length;
+      const opened = (d) => now - (d.openedAt ?? turn.startedAt ?? now) >= WINDOW + 5000;
+      const restartable = (d) => typeof d.session?.restart === 'function' && opened(d) && now - (d.lastRestartAt ?? 0) >= 30000;
+      // 1. everybody is mute although the microphone hears a voice: the connections are dead (the service only says so ~2 minutes later,
+      // « Timeout waiting next packet »), replace them all now.
+      const voicedAt = (turn.voiced ?? []).filter((t) => now - t <= WINDOW);
+      const voiced = voicedAt.length;
+      const heard = turn.dirs.reduce((n, d) => n + count(d), 0);
+      // the voice has to be there since (almost) the start of the window, not just have begun: a service takes a moment to answer a first sentence
+      const sinceStart = voiced > 0 ? now - voicedAt[0] >= WINDOW * 0.8 : false;
+      if (voiced >= MIN_VOICED && sinceStart && heard === 0 && turn.dirs.every(restartable)) {
+        this.emit({ type: 'note', text: `${this.profile.label} : aucun texte depuis ${Math.round(WINDOW / 1000)} s alors que le micro entend une voix (${(voiced / 10).toFixed(0)} s) → connexions remplacées` });
+        for (const d of turn.dirs) {
+          d.lastRestartAt = now;
+          d.session.restart('connexion morte');
+        }
+        // The network keeps dropping: send only the speech from now on (silence is the biggest part of a conversation), the low-bandwidth mode.
+        turn.deadCount = (turn.deadCount ?? 0) + 1;
+        if (turn.deadCount >= 3 && !turn.sendGate) {
+          turn.sendGate = new SendGate(this.sendGateOptions);
+          this.emit({ type: 'note', text: `${this.profile.label} : réseau instable (${turn.deadCount} connexions mortes) → mode faible débit : seule la parole est envoyée` });
+        }
+        return;
+      }
+      // 2. one direction is mute while its sibling still hears the speech: replace the mute one.
+      if (turn.router && !turn.router.broadcast) return; // routed: the direction that does not listen is rightly mute
+      for (const d of turn.dirs) {
+        const sibling = turn.dirs.find((x) => x !== d);
+        if (!sibling || !restartable(d)) continue;
+        if (count(sibling) >= 4 && count(d) === 0) {
+          d.lastRestartAt = now;
+          this.emit({ type: 'note', text: `${this.profile.label} ${d.from}→${d.to} : aucun texte depuis ${Math.round(WINDOW / 1000)} s alors que l'autre sens en reçoit (${count(sibling)}) → session remplacée` });
+          d.session.restart('session muette');
+        }
+      }
+    }, 3000);
+    turn.sessionWatch.unref?.();
   }
 
   armIdleStop(turn) {
@@ -505,7 +824,8 @@ export default class LiveTranslationEngine {
           this.emit({ type: 'note', text: `micro toujours muet : essai avec la source « ${next} » et renouvellement du service d'arrière-plan` });
           this.emit({ type: 'mic-stuck', attempt: turn.stuck });
         }
-        await this.mic.restart();
+        const limitMs = this.micRestartTimeoutMs ?? MIC_RESTART_TIMEOUT_MS;
+        await this.withTimeout(this.mic.restart(), limitMs, `pas de réponse en ${Math.round(limitMs / 1000)} s`);
         if (this.turnId === turn.id && !turn.ended) this.mic.setSink(onChunk);
         this.emit({ type: 'note', text: 'micro redémarré' });
       } catch (error) {
@@ -514,6 +834,17 @@ export default class LiveTranslationEngine {
       turn.restarting = false;
     }, Math.max(100, Math.min(1000, this.stallMs)));
     turn.stallTimer.unref?.();
+  }
+
+  /** `promise`, or a rejection with `message` after `ms` (the promise itself is left to settle on its own). */
+  withTimeout(promise, ms, message) {
+    let timer;
+    const limit = new Promise((_, reject) => {
+      timer = this.timers.setTimeout(() => reject(new Error(message)), ms);
+      timer?.unref?.();
+    });
+    Promise.resolve(promise).catch(() => {}); // given up on time-out: nobody listens any more
+    return Promise.race([promise, limit]).finally(() => this.timers.clearTimeout(timer));
   }
 
   /** Tap on a zone while listening: stop sending, let the service flush the last words, play them, go idle. */
@@ -533,6 +864,7 @@ export default class LiveTranslationEngine {
       if (this.turnId !== id) return;
       turn.spotter?.abort();
       await Promise.all(turn.dirs.map((d) => d.session.close()));
+      turn.closed = true; // a session that still calls back now (late audio or text) must not open a voice or wake the turn up
       if (this.turnId !== id) return;
       turn.dirs.forEach((d) => this.endBurst(turn, d));
       this.reportStats(turn);
@@ -557,6 +889,11 @@ export default class LiveTranslationEngine {
     if (this.muteWhilePlaying && turn?.heardSec) {
       const share = Math.round(((turn.mutedSec ?? 0) / turn.heardSec) * 100);
       this.emit({ type: 'note', text: `micro coupé pendant la lecture (option active) : ${(turn.mutedSec ?? 0).toFixed(1)} s sur ${turn.heardSec.toFixed(1)} s (${share} %) non envoyées au service` });
+    }
+    if (turn?.router) {
+      const r = turn.router;
+      const lags = [...(turn.voiceLags ?? [])].sort((a, b) => a - b);
+      this.emit({ type: 'note', text: `aiguillage : ${r.switches} changements de sens pour ${r.utterances} prises de parole · indice de langue ${r.evidenceLagMs == null ? 'jamais reçu' : `${(r.evidenceLagMs / 1000).toFixed(1)} s après le début d'une phrase`} · délai de la voix ${lags.length ? (lags[Math.floor((lags.length - 1) / 2)] / 1000).toFixed(1) + ' s' : 'non mesuré'} · crête du micro ${r.peak.toFixed(3)}${r.broadcast ? ' · fini avec les deux sens à l\'écoute (détecteur arrêté)' : ''}` });
     }
     for (const d of turn?.dirs ?? []) {
       this.emit({
@@ -584,6 +921,7 @@ export default class LiveTranslationEngine {
       this.reportStats(turn);
     }
     this.clearTimers(turn);
+    if (turn) turn.closed = true;
     turn?.spotter?.abort();
     turn?.dirs.forEach((d) => d.session.abort());
     turn?.streams.forEach((stream) => stream.abort());
@@ -600,6 +938,7 @@ export default class LiveTranslationEngine {
     this.timers.clearTimeout(turn.idleStopTimer);
     this.timers.clearTimeout(turn.watchdog);
     this.timers.clearInterval(turn.stallTimer);
+    this.timers.clearInterval(turn.sessionWatch);
     turn.dirs.forEach((d) => this.timers.clearTimeout(d.timer));
   }
 

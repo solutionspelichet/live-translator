@@ -95,7 +95,7 @@ export const DEFAULT_PRICES = Object.freeze({
   elevenPerThousandChars: 0.05, // Flash / Turbo, ElevenLabs API price list ($0.10 for Multilingual v2 / v3)
   openaiLivePerMin: 0.034, // gpt-realtime-translate, per minute of audio sent
   openaiTranscribePerMin: 0.017, // gpt-realtime-whisper (source transcript), per minute
-  geminiInPerMin: 0.0053, // gemini-3.5-live-translate-preview, audio in (25 tokens/s × $3.50 per million); a free tier exists
+  geminiInPerMin: 0.0053, // gemini-4-live-translate (same price as the 3.5 preview), audio in (25 tokens/s × $3.50 per million); a free tier exists
   geminiOutPerMin: 0.0315, // same, audio out ($21 per million tokens)
   mistralSttPerMin: 0.008, // Voxtral Mini Transcribe Realtime
   mistralTtsPerKChars: 0.016, // Voxtral TTS, per 1 000 characters (the translation by Mistral Small is a fraction of a cent, not counted)

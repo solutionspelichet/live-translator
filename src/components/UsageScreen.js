@@ -45,6 +45,19 @@ export default function UsageScreen({ visible, usage, prices, onPrices, onReset,
     fetchQuotas({ deeplKey: env.deeplKey, elevenLabsKey: env.elevenLabsKey }, { elevenLabsBase: env.elevenLabsBaseUrl }).then(setQuotas);
   }, [visible]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // The prices are saved when a field is left or the screen closed, not at every keystroke (each save writes the secure storage and a
+  // line of the journal).
+  const commit = () => {
+    const next = Object.fromEntries(Object.entries(draft).filter(([, v]) => v !== ''));
+    const before = prices ?? {};
+    const keys = new Set([...Object.keys(next), ...Object.keys(before)]);
+    if ([...keys].some((k) => String(next[k] ?? '') !== String(before[k] ?? ''))) onPrices(next);
+  };
+  const close = () => {
+    commit();
+    onClose();
+  };
+
   const periods = [
     ['Cette session (depuis l’ouverture de l’app)', usage.session],
     ['Aujourd’hui', usage.today],
@@ -53,11 +66,11 @@ export default function UsageScreen({ visible, usage, prices, onPrices, onReset,
   ];
 
   return (
-    <Modal visible={visible} animationType="slide" onRequestClose={onClose}>
+    <Modal visible={visible} animationType="slide" onRequestClose={close}>
       <SafeAreaView style={styles.root}>
         <View style={styles.header}>
           <Text style={styles.title}>Consommation</Text>
-          <Pressable onPress={onClose} hitSlop={12} accessibilityRole="button">
+          <Pressable onPress={close} hitSlop={12} accessibilityRole="button">
             <Text style={styles.link}>Fermer</Text>
           </Pressable>
         </View>
@@ -107,11 +120,9 @@ export default function UsageScreen({ visible, usage, prices, onPrices, onReset,
                 placeholder={String(DEFAULT_PRICES[key])}
                 placeholderTextColor={palette().placeholder}
                 keyboardType="decimal-pad"
-                onChangeText={(t) => {
-                  const clean = t.replace(',', '.');
-                  setDraft((d) => ({ ...d, [key]: clean }));
-                  onPrices({ ...Object.fromEntries(Object.entries({ ...draft, [key]: clean }).filter(([, v]) => v !== '')) });
-                }}
+                onChangeText={(text) => setDraft((d) => ({ ...d, [key]: text.replace(',', '.') }))}
+                onBlur={commit}
+                accessibilityLabel={t(PRICE_LABELS[key])}
               />
             </View>
           ))}
