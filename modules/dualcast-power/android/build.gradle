@@ -9,10 +9,11 @@ version = '0.1.0'
 android {
   namespace "expo.modules.dualcastpower"
   defaultConfig {
+    // Required by the Expo module Gradle plugin, even for a library.
     versionCode 1
     versionName "0.1.0"
   }
-  lintOptions {
+  lint {
     abortOnError false
   }
 }

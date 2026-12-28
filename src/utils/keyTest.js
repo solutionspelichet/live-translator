@@ -1,11 +1,19 @@
 // Checks the three API keys (and the two voices) with cheap read-only calls — no credits spent.
 import { ApiError, describeError } from './http.js';
+import { webFetch } from './webProxy.js'; // web version: DeepL only answers through the user's relay (CORS)
 
 export const deeplBaseFor = (key) => (key?.endsWith(':fx') ? 'https://api-free.deepl.com' : 'https://api.deepl.com');
 
+/**
+ * A message with a variable part: `message` is the French text filled in; `key` + `vars` let the screen translate it (`t(key, vars)`).
+ * Every other message is a fixed French text, translated as is.
+ */
+const say = (key, vars) => ({ message: key.replace(/\{(\w+)\}/g, (m, k) => (vars?.[k] ?? m)), key, vars });
+
 async function check(service, fn) {
   try {
-    return { ok: true, message: (await fn()) ?? 'OK' };
+    const result = (await fn()) ?? 'OK';
+    return typeof result === 'string' ? { ok: true, message: result } : { ok: true, ...result };
   } catch (err) {
     if (err instanceof ApiError && err.status === 0) return { ok: false, message: describeError(err) };
     if (err instanceof ApiError && /missing_permissions/i.test(err.detail)) {
@@ -30,7 +38,7 @@ async function get(service, url, headers, fetchImpl) {
  * @param {{deepgram?: string, deepl?: string, elevenlabs?: string, voices?: string[]}} keys
  * @returns {Promise<{deepgram, deepl, elevenlabs, voices: object[]}>} each `{ok, message}`
  */
-export async function testKeys(keys, { fetchImpl = fetch, elevenLabsBase = 'https://api.elevenlabs.io' } = {}) {
+export async function testKeys(keys, { fetchImpl = webFetch, elevenLabsBase = 'https://api.elevenlabs.io' } = {}) {
   const missing = { ok: false, message: 'clé non renseignée' };
   const deepgram = !keys.deepgram
     ? missing
@@ -42,7 +50,7 @@ export async function testKeys(keys, { fetchImpl = fetch, elevenLabsBase = 'http
     : await check('DeepL', async () => {
         const usage = await get('DeepL', `${deeplBaseFor(keys.deepl)}/v2/usage`, { Authorization: `DeepL-Auth-Key ${keys.deepl}` }, fetchImpl);
         const left = usage.character_limit ? usage.character_limit - usage.character_count : null;
-        return left == null ? 'clé valide' : `clé valide · ${String(left).replace(/\B(?=(\d{3})+(?!\d))/g, ' ')} caractères restants`;
+        return left == null ? 'clé valide' : say('clé valide · {n} caractères restants', { n: String(left).replace(/\B(?=(\d{3})+(?!\d))/g, ' ') });
       });
   const elevenlabs = !keys.elevenlabs
     ? missing
@@ -55,7 +63,7 @@ export async function testKeys(keys, { fetchImpl = fetch, elevenLabsBase = 'http
       !keys.elevenlabs || !id
         ? { ok: false, message: 'identifiant de voix manquant' }
         : await check('ElevenLabs', () =>
-            get('ElevenLabs', `${elevenLabsBase}/v1/voices/${encodeURIComponent(id)}`, { 'xi-api-key': keys.elevenlabs }, fetchImpl).then((v) => `voix « ${v.name ?? id} »`),
+            get('ElevenLabs', `${elevenLabsBase}/v1/voices/${encodeURIComponent(id)}`, { 'xi-api-key': keys.elevenlabs }, fetchImpl).then((v) => say('voix « {name} »', { name: v.name ?? id })),
           ),
     );
   }
@@ -66,7 +74,7 @@ export async function testKeys(keys, { fetchImpl = fetch, elevenLabsBase = 'http
  * OpenAI key for the live translation strategy: valid? and can this account use the translation model?
  * (Read-only calls, nothing is billed.)
  */
-export async function testOpenAiKey(key, { fetchImpl = fetch, base = 'https://api.openai.com/v1' } = {}) {
+export async function testOpenAiKey(key, { fetchImpl = webFetch, base = 'https://api.openai.com/v1' } = {}) {
   if (!key) return { ok: false, message: 'clé non renseignée' };
   const valid = await check('OpenAI', () => get('OpenAI', `${base}/models`, { Authorization: `Bearer ${key}` }, fetchImpl).then(() => 'clé valide'));
   if (!valid.ok) return valid;
@@ -85,38 +93,38 @@ export async function testOpenAiKey(key, { fetchImpl = fetch, base = 'https://ap
  * Gemini key for the live translation strategy: valid? and can this account see the translation model?
  * (Read-only calls, nothing is billed.)
  */
-export async function testGeminiKey(key, { fetchImpl = fetch, base = 'https://generativelanguage.googleapis.com/v1beta' } = {}) {
+export async function testGeminiKey(key, { fetchImpl = webFetch, base = 'https://generativelanguage.googleapis.com/v1beta' } = {}) {
   if (!key) return { ok: false, message: 'clé non renseignée' };
   const headers = { 'x-goog-api-key': key };
   const valid = await check('Gemini', () => get('Gemini', `${base}/models?pageSize=1`, headers, fetchImpl).then(() => 'clé valide'));
   if (!valid.ok) return valid;
   try {
-    await get('Gemini', `${base}/models/gemini-3.5-live-translate-preview`, headers, fetchImpl);
+    await get('Gemini', `${base}/models/gemini-4-live-translate`, headers, fetchImpl);
     return { ok: true, message: 'clé valide · modèle de traduction en direct disponible' };
   } catch (err) {
     if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
-      return { ok: false, message: "clé valide, mais ce compte n'a pas accès au modèle gemini-3.5-live-translate-preview" };
+      return { ok: false, message: "clé valide, mais ce compte n'a pas accès au modèle gemini-4-live-translate" };
     }
     return { ok: true, message: 'clé valide (disponibilité du modèle non vérifiable)' };
   }
 }
 
 /** Mistral key for the live strategy: valid? and can it list the Voxtral voices? (read-only calls, nothing is billed) */
-export async function testMistralKey(key, { fetchImpl = fetch, base = 'https://api.mistral.ai' } = {}) {
+export async function testMistralKey(key, { fetchImpl = webFetch, base = 'https://api.mistral.ai' } = {}) {
   if (!key) return { ok: false, message: 'clé non renseignée' };
   const headers = { Authorization: `Bearer ${key}` };
   const valid = await check('Mistral', () => get('Mistral', `${base}/v1/models`, headers, fetchImpl).then(() => 'clé valide'));
   if (!valid.ok) return valid;
   try {
     const voices = await get('Mistral', `${base}/v2/audio/voices?type=preset&page_size=1`, headers, fetchImpl);
-    return { ok: true, message: `clé valide · voix Voxtral disponibles${voices?.data?.length ? '' : ' (liste vide)'}` };
+    return { ok: true, message: voices?.data?.length ? 'clé valide · voix Voxtral disponibles' : 'clé valide · voix Voxtral disponibles (liste vide)' };
   } catch {
     return { ok: true, message: 'clé valide (voix Voxtral non vérifiables : essayez une traduction courte)' };
   }
 }
 
 /** The voices available on the account: [{ id, name, hint }]. Throws an ApiError. */
-export async function listVoices(apiKey, { fetchImpl = fetch, elevenLabsBase = 'https://api.elevenlabs.io' } = {}) {
+export async function listVoices(apiKey, { fetchImpl = webFetch, elevenLabsBase = 'https://api.elevenlabs.io' } = {}) {
   const json = await get('ElevenLabs', `${elevenLabsBase}/v1/voices`, { 'xi-api-key': apiKey }, fetchImpl);
   return (json.voices ?? []).map((v) => ({
     id: v.voice_id,
@@ -159,7 +167,7 @@ export function checkDeepgramLanguage(lang, key, { WebSocketImpl = WebSocket, ur
 }
 
 /** Languages DeepL accepts with this key: { source: Set, target: Set }. */
-export async function deeplLanguages(key, { fetchImpl = fetch } = {}) {
+export async function deeplLanguages(key, { fetchImpl = webFetch } = {}) {
   const base = deeplBaseFor(key);
   const headers = { Authorization: `DeepL-Auth-Key ${key}` };
   const [src, tgt] = await Promise.all(
@@ -195,7 +203,7 @@ export async function testLanguages({ deepgramKey, deeplKey, languages }, opts =
       deeplResult =
         okSource && okTarget
           ? { ok: true, message: 'traduction disponible' }
-          : { ok: false, message: `non prise en charge par DeepL (${!okSource ? 'comme langue parlée' : 'comme langue de sortie'})` };
+          : { ok: false, message: !okSource ? 'non prise en charge par DeepL (comme langue parlée)' : 'non prise en charge par DeepL (comme langue de sortie)' };
     } else {
       deeplResult = { ok: false, message: deeplFailure ?? 'clé non renseignée' };
     }
@@ -208,7 +216,7 @@ export async function testLanguages({ deepgramKey, deeplKey, languages }, opts =
  * Exact remaining quotas straight from the services (best effort: a restricted key may not be allowed
  * to read them). → { deepl: {used, limit}|null, elevenlabs: {used, limit}|null }
  */
-export async function fetchQuotas({ deeplKey, elevenLabsKey }, { fetchImpl = fetch, elevenLabsBase = 'https://api.elevenlabs.io' } = {}) {
+export async function fetchQuotas({ deeplKey, elevenLabsKey }, { fetchImpl = webFetch, elevenLabsBase = 'https://api.elevenlabs.io' } = {}) {
   const out = { deepl: null, elevenlabs: null };
   if (deeplKey) {
     try {

@@ -3,7 +3,7 @@ import CATALOG from './catalog.js';
 /**
  * Interface language. The French text of the app IS the key: `t('Réglages')` returns it as is in French and its English / Chinese
  * version from the catalog otherwise (a text missing from the catalog stays in French, never blank). Texts with a variable use
- * `{name}` placeholders: `t('{n} passages gardés', { n: 3 })`.
+ * `{name}` placeholders: `t('Depuis le {date}', { date })`.
  */
 export const UI_LANGUAGES = Object.freeze([
   { code: 'fr', flag: '🇫🇷', label: 'Français' },

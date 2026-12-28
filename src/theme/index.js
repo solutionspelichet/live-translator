@@ -19,10 +19,12 @@ export const PALETTES = Object.freeze({
     textSoft: '#C5C9DA', // labels
     textMuted: '#8E94AB', // hints
     textFaint: '#7A8096', // small meta
-    placeholder: '#565C73',
+    placeholder: '#80869C', // ≥ 4.5:1 on surface / inset (WCAG AA)
     accent: '#4C5DF5',
     accentAlt: '#8B5CF6', // second stop of the accent gradient
     accentSoft: '#1B2040', // tinted background (icon chips, selected rows)
+    cyan: '#22D3EE', // second accent: what the app PRODUCES for you (pronunciations, live translations) — indigo stays for actions
+    cyanSoft: '#0E2B33', // tinted background for it
     onAccent: '#FFFFFF',
     chipOn: '#4C5DF5', // a selected chip
     link: '#8E9BFF',
@@ -63,10 +65,12 @@ export const PALETTES = Object.freeze({
     textSoft: '#3C3F4C',
     textMuted: '#5F6475',
     textFaint: '#6B7083',
-    placeholder: '#A0A5B5',
+    placeholder: '#64697C', // ≥ 4.5:1 on surface / inset (WCAG AA)
     accent: '#4C5DF5',
     accentAlt: '#8B5CF6',
     accentSoft: '#E8EBFF',
+    cyan: '#0E7490',
+    cyanSoft: '#DDF6FB',
     onAccent: '#FFFFFF',
     chipOn: '#DDE2FF',
     link: '#3547E0',

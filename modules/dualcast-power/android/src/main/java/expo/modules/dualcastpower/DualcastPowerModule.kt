@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import expo.modules.kotlin.Promise
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
@@ -50,6 +51,11 @@ class DualcastPowerModule : Module() {
   private val speakerExecutor = Executors.newSingleThreadExecutor { runnable ->
     Thread(runnable, "DualCast-speaker").also { it.isDaemon = true }
   }
+  // speakerDrain polls on its own thread: sleeping on Expo's shared AsyncFunction queue would block every other module
+  // (SecureStore, Haptics…) for the length of a sentence.
+  private val drainExecutor = Executors.newSingleThreadExecutor { runnable ->
+    Thread(runnable, "DualCast-drain").also { it.isDaemon = true }
+  }
 
   // Native timers (see setTimer): React Native's own JS timers are suspended when the screen is off.
   private val timerExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -64,7 +70,8 @@ class DualcastPowerModule : Module() {
     Name("DualcastPower")
 
     // PCM16 mono chunks from startCapture(), base64 encoded: { data: String }
-    Events("onAudio", "onTimer")
+    // onCaptureError: the capture thread stopped on its own (read error): { code: Int }
+    Events("onAudio", "onTimer", "onCaptureError")
 
     // Safety timeout (12 h) so a crash can never leave a lock held forever.
     Function("acquireWakeLocks") {
@@ -175,6 +182,7 @@ class DualcastPowerModule : Module() {
       try {
         record.startRecording()
       } catch (e: Exception) {
+        releaseEffects()
         record.release()
         return@Function "error_start"
       }
@@ -183,17 +191,28 @@ class DualcastPowerModule : Module() {
       val module = this@DualcastPowerModule
       captureThread = Thread {
         val buffer = ByteArray(chunkFrames * 2)
+        var errorCode = 0
         while (capturing) {
           var offset = 0
           while (offset < buffer.size && capturing) {
             val read = record.read(buffer, offset, buffer.size - offset)
-            if (read <= 0) break
+            if (read <= 0) {
+              errorCode = read
+              break
+            }
             offset += read
           }
           if (offset == buffer.size && capturing) {
             module.sendEvent("onAudio", mapOf("data" to Base64.encodeToString(buffer, Base64.NO_WRAP)))
           } else if (offset == 0) {
             break
+          }
+        }
+        // Stopped by itself (not by stopCapture): tell JS instead of going silent.
+        if (capturing && audioRecord === record) {
+          try {
+            module.sendEvent("onCaptureError", mapOf("code" to errorCode))
+          } catch (e: Exception) {
           }
         }
       }.also {
@@ -279,18 +298,31 @@ class DualcastPowerModule : Module() {
       true
     }
 
+    /** True while the capture thread is running (false after stopCapture or once it stopped on a read error). */
+    Function("isCapturing") {
+      capturing && captureThread?.isAlive == true
+    }
+
     /** Waits until everything queued has been played (or `timeoutMs`, or the stream was closed). */
-    AsyncFunction("speakerDrain") { timeoutMs: Int ->
-      val track = speakerTrack ?: return@AsyncFunction true
-      val deadline = System.currentTimeMillis() + timeoutMs
-      var done = false
-      while (!done && System.currentTimeMillis() < deadline) {
-        if (speakerTrack !== track) return@AsyncFunction true
-        val played = try { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL } catch (e: Exception) { return@AsyncFunction true }
-        done = played >= speakerFrames.get()
-        if (!done) Thread.sleep(25)
+    AsyncFunction("speakerDrain") { timeoutMs: Int, promise: Promise ->
+      val track = speakerTrack
+      if (track == null) {
+        promise.resolve(true)
+        return@AsyncFunction
       }
-      done
+      try {
+        drainExecutor.execute {
+          val result = try {
+            drainTrack(track, timeoutMs)
+          } catch (e: Exception) {
+            true
+          }
+          promise.resolve(result)
+        }
+      } catch (e: Exception) {
+        // executor shut down (module destroyed)
+        promise.resolve(true)
+      }
     }
 
     /** Cut what is playing and close the speaker stream. */
@@ -308,10 +340,44 @@ class DualcastPowerModule : Module() {
       stopCaptureInternal()
       speakerCloseInternal()
       speakerExecutor.shutdownNow()
+      drainExecutor.shutdownNow()
       timerExecutor.shutdownNow()
       if (wakeLock?.isHeld == true) wakeLock?.release()
       if (wifiLock?.isHeld == true) wifiLock?.release()
     }
+  }
+
+  /** Polls (on drainExecutor) until `track` has played every frame written, the deadline passes or the stream was closed. */
+  private fun drainTrack(track: AudioTrack, timeoutMs: Int): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    var done = false
+    while (!done && System.currentTimeMillis() < deadline) {
+      if (speakerTrack !== track) return true
+      val played = try {
+        track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+      } catch (e: Exception) {
+        return true
+      }
+      done = played >= speakerFrames.get()
+      if (!done) {
+        try {
+          Thread.sleep(25)
+        } catch (e: InterruptedException) {
+          return true
+        }
+      }
+    }
+    return done
+  }
+
+  private fun releaseEffects() {
+    effects.forEach {
+      try {
+        it.release()
+      } catch (e: Exception) {
+      }
+    }
+    effects.clear()
   }
 
   private fun speakerCloseInternal() {
@@ -338,13 +404,7 @@ class DualcastPowerModule : Module() {
     } catch (e: InterruptedException) {
     }
     captureThread = null
-    effects.forEach {
-      try {
-        it.release()
-      } catch (e: Exception) {
-      }
-    }
-    effects.clear()
+    releaseEffects()
     audioRecord?.let {
       try {
         it.stop()

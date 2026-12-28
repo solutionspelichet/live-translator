@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Pressable, SafeAreaView, ScrollView, Share, StyleSheet, View } from 'react-native';
 
 import { env } from '../config/env';
@@ -39,7 +39,12 @@ export default function MeetingDetail({ meeting: initial, settings, onSettingsCh
   const [extra, setExtra] = useState('');
   const hasKey = Boolean(env.openRouterKey);
 
-  const update = async (next) => {
+  // `update` takes the new meeting or a function of the LATEST one: a transcription or minutes that took a minute must not
+  // overwrite what was edited meanwhile (a speaker renamed, a minutes deleted…).
+  const latest = useRef(initial);
+  const update = async (change) => {
+    const next = typeof change === 'function' ? change(latest.current) : change;
+    latest.current = next;
     setMeeting(next);
     await MeetingStore.save(next).catch(() => {});
   };
@@ -72,7 +77,7 @@ export default function MeetingDetail({ meeting: initial, settings, onSettingsCh
             try {
               const r = await transcribeRecording(meeting.audioUri, { language: meeting.language, onProgress: setProgress });
               UsageTracker.add({ dgPreSec: meeting.durationSec });
-              await update({ ...meeting, segments: r.segments, speakers: {}, source: 'precise' });
+              await update((m) => ({ ...m, segments: r.segments, speakers: {}, source: 'precise' }));
             } catch (error) {
               Alert.alert(t('Transcription impossible'), describeError(error));
             }
@@ -104,7 +109,7 @@ export default function MeetingDetail({ meeting: initial, settings, onSettingsCh
       });
       UsageTracker.add({ orTokens: result.usage.promptTokens + result.usage.completionTokens, orCostUsd: result.usage.cost });
       const note = { id: `n${Date.now().toString(36)}`, createdAt: Date.now(), language, template, model: chosenModel, text: result.text };
-      await update({ ...meeting, minutes: [note, ...meeting.minutes] });
+      await update((m) => ({ ...m, minutes: [note, ...(m.minutes ?? [])] }));
       onSettingsChange({ ...settings, minutesLanguage: language, minutesTemplate: template, minutesModel: model });
       setShowMinutesForm(false);
       if (result.truncated) Alert.alert(t('Compte rendu peut-être incomplet'), t('Le modèle a atteint sa limite de longueur même après plusieurs reprises. Choisissez un modèle qui écrit plus long ou ajoutez la consigne « sois plus concis ».'));
@@ -129,12 +134,14 @@ export default function MeetingDetail({ meeting: initial, settings, onSettingsCh
     setBusy(null);
   };
 
-  const rename = (id, name) => {
-    const speakers = { ...names };
-    if (name.trim()) speakers[id] = name.trim();
-    else delete speakers[id];
-    update({ ...meeting, speakers });
-  };
+  const rename = (id, name) =>
+    update((m) => {
+      const speakers = { ...m.speakers };
+      if (name.trim()) speakers[id] = name.trim();
+      else delete speakers[id];
+      return { ...m, speakers };
+    });
+
 
   const confirmDelete = () =>
     Alert.alert(t('Supprimer cette réunion ?'), t('La transcription, les comptes rendus et l’enregistrement audio seront effacés du téléphone.'), [
@@ -156,8 +163,11 @@ export default function MeetingDetail({ meeting: initial, settings, onSettingsCh
         <TextInput
           style={styles.title}
           value={meeting.title}
-          onChangeText={(t) => setMeeting({ ...meeting, title: t })}
-          onEndEditing={() => update(meeting)}
+          onChangeText={(text) => {
+            latest.current = { ...latest.current, title: text };
+            setMeeting(latest.current);
+          }}
+          onEndEditing={() => update(latest.current)}
           placeholderTextColor={palette().placeholder}
         />
         <Text style={styles.meta}>
@@ -236,7 +246,7 @@ export default function MeetingDetail({ meeting: initial, settings, onSettingsCh
                 onPress={() =>
                   Alert.alert(t('Supprimer ce compte rendu ?'), t('Seul ce compte rendu est effacé, pas la transcription.'), [
                     { text: t('Annuler'), style: 'cancel' },
-                    { text: t('Supprimer'), style: 'destructive', onPress: () => update({ ...meeting, minutes: meeting.minutes.filter((m) => m.id !== n.id) }) },
+                    { text: t('Supprimer'), style: 'destructive', onPress: () => update((cur) => ({ ...cur, minutes: cur.minutes.filter((m) => m.id !== n.id) })) },
                   ])
                 }
                 hitSlop={12}

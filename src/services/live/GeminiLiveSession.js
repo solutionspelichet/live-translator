@@ -1,3 +1,4 @@
+import { geminiSpeechConfig } from '../../utils/geminiVoices.js';
 import { ApiError } from '../../utils/http.js';
 import { pcm16Base64ToFloat } from '../../utils/pcm.js';
 import { defaultTimers } from '../../utils/timers.js';
@@ -5,7 +6,11 @@ import { defaultTimers } from '../../utils/timers.js';
 const MAX_PENDING = 100; // audio chunks kept while the socket is (re)connecting
 const MAX_ATTEMPTS = 30;
 const OUTPUT_RATE = 24000; // Gemini Live speaks 24 kHz mono PCM16
-const MODEL = 'models/gemini-3.5-live-translate-preview';
+export const GEMINI_MODELS = Object.freeze({
+  new: 'models/gemini-4-live-translate', // stable since December 2026
+  old: 'models/gemini-3.5-live-translate-preview', // the previous preview, kept as a fallback
+});
+const MODEL = GEMINI_MODELS.new;
 const SWAP_QUIET_MS = 1200; // the live connection is handed over when nothing came from it for this long
 const QUIET_MS = 1500; // after the end of the stream: the last words are over when nothing came for this long
 // The account has no credit left (« Your prepayment credits are depleted », close code 1011): retrying cannot help, the user must top up.
@@ -27,7 +32,7 @@ function decodeText(data) {
 }
 
 /**
- * One Gemini Live TRANSLATE session (`gemini-3.5-live-translate-preview`): continuous audio in (16 kHz PCM16, base64),
+ * One Gemini Live TRANSLATE session (`gemini-4-live-translate` by default, or the older `gemini-3.5-live-translate-preview`): continuous audio in (16 kHz PCM16, base64),
  * translated audio + transcripts out, for ONE target language. Same surface as OpenAiLiveSession (the engine holds either).
  *
  * With `echoTargetLanguage: false` (our default) the model stays SILENT when the speech is already in the target language:
@@ -52,8 +57,8 @@ function decodeText(data) {
  * @param {Function} [opts.WebSocketImpl]
  */
 export default class GeminiLiveSession {
-  constructor({ target, transcribeInput = false, echo = false, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers = defaultTimers, WebSocketImpl, quietMs = QUIET_MS, swapQuietMs = SWAP_QUIET_MS }) {
-    Object.assign(this, { target, transcribeInput, echo, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers, quietMs, swapQuietMs });
+  constructor({ target, transcribeInput = false, echo = false, voice = '', model = MODEL, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers = defaultTimers, WebSocketImpl, quietMs = QUIET_MS, swapQuietMs = SWAP_QUIET_MS }) {
+    Object.assign(this, { target, transcribeInput, echo, voice, model, apiKey, url, onAudio, onInputText, onOutputText, onInputLanguage, onStatus, onNote, onError, timers, quietMs, swapQuietMs });
     this.WebSocketImpl = WebSocketImpl ?? globalThis.WebSocket;
     this.ws = null;
     this.ready = false; // setupComplete received
@@ -75,7 +80,12 @@ export default class GeminiLiveSession {
 
   /** @param {boolean} [standby]  open the NEXT connection beside the live one (end of a session announced by the service) */
   connect(standby = false) {
-    if (this.dead) return;
+    // A reconnection that was waiting when the turn ended (close / abort) must not open a socket nobody will close.
+    if (this.dead || this.closing) return;
+    if (!standby) {
+      this.timers.clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
     let ws;
     try {
       ws = new this.WebSocketImpl(`${this.url}?key=${encodeURIComponent(this.apiKey)}`);
@@ -92,7 +102,7 @@ export default class GeminiLiveSession {
       // The transcription switches belong to `setup` itself (the server rejects them inside generationConfig, error 1007);
       // the translation settings belong to generationConfig.
       const setup = {
-        model: MODEL,
+        model: this.model,
         generationConfig: {
           responseModalities: ['AUDIO'],
           translationConfig: { targetLanguageCode: this.target, echoTargetLanguage: this.echo },
@@ -100,6 +110,12 @@ export default class GeminiLiveSession {
         outputAudioTranscription: {},
       };
       if (this.transcribeInput) setup.inputAudioTranscription = {};
+      // A chosen voice (optional). If the service refuses the setup because of it, the next attempt goes without (see onclose).
+      const speech = this.voiceRefused ? undefined : geminiSpeechConfig(this.voice);
+      if (speech) {
+        setup.generationConfig.speechConfig = speech;
+        this.voiceSent = true;
+      }
       // On ITS OWN socket: the standby connection's setup went into the live one (`this.send` writes to this.ws), the service refused a
       // second setup in a running session (« Request contains an invalid argument ») and the turn ended 3 s after every GoAway.
       try {
@@ -141,6 +157,11 @@ export default class GeminiLiveSession {
         this.rejections = (this.rejections ?? []).filter((t) => now - t < 60000);
         this.rejections.push(now);
         if (this.rejections.length <= 3) return this.lost(`refus du service en cours de session (${e.code})`);
+      }
+      if ((e?.code === 1007 || e?.code === 1008) && this.voiceSent && !this.voiceRefused && !this.everReady) {
+        this.voiceRefused = true; // the chosen voice may be the reason: try again without it
+        this.onNote?.(`Gemini live : la voix « ${this.voice} » est refusée par le service, nouvel essai avec la voix du modèle`);
+        return this.lost('voix refusée');
       }
       if (e?.code === 1007 || e?.code === 1008) return this.fail(new ApiError('Gemini', 400, reason || `refusé par le service (${e.code})`));
       this.lost(`${e?.code ?? ''} ${reason}`.trim());
@@ -272,6 +293,9 @@ export default class GeminiLiveSession {
     this.renewing = false;
     this.ready = true;
     this.attempts = 0;
+    // A reconnection scheduled before the standby got ready must not replace the connection that just took over.
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.onNote?.('Gemini live : nouvelle connexion prête, bascule sans coupure');
     try {
       old?.close();
@@ -294,11 +318,34 @@ export default class GeminiLiveSession {
     } catch {}
   }
 
+  /**
+   * Drop the live connection and open a fresh one right away (the engine found this session stuck: it keeps saying the same passage
+   * again instead of translating the new speech). The audio of the gap is queued and sent to the new connection.
+   */
+  restart(reason = 'session bloquée') {
+    if (this.dead || this.closing) return false;
+    this.onNote?.(`Gemini live : ${reason} → nouvelle connexion`);
+    const old = this.ws;
+    this.ws = null; // its close is not a loss to reconnect from
+    this.ready = false;
+    try {
+      old?.close();
+    } catch {}
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    this.connect();
+    return true;
+  }
+
   lost(reason) {
     if (this.dead || this.closing) return;
     if (++this.attempts > MAX_ATTEMPTS) return this.fail(new ApiError('Gemini', 0, `connexion perdue (${reason})`));
     this.setStatus(`reconnecting (${reason || 'perdue'})`);
-    this.timers.setTimeout(() => this.connect(), Math.min(5000, 300 * this.attempts));
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = this.timers.setTimeout(() => {
+      this.retryTimer = null;
+      this.connect();
+    }, Math.min(5000, 300 * this.attempts));
   }
 
   fail(error) {
@@ -340,6 +387,8 @@ export default class GeminiLiveSession {
 
   finishClose() {
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.setStatus('closed');
     try {
       this.next?.close();
@@ -356,6 +405,8 @@ export default class GeminiLiveSession {
     this.closing = true;
     this.pending = [];
     this.timers.clearTimeout(this.closeTimer);
+    this.timers.clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     const ws = this.ws;
     this.ws = null;
     try {

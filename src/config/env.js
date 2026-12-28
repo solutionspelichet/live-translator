@@ -16,6 +16,7 @@ const FIELDS = [
   'EXPO_PUBLIC_BYTEPLUS_API_KEY',
   'EXPO_PUBLIC_MISTRAL_API_KEY',
   'EXPO_PUBLIC_DOUBAO_SPEAKER_ID',
+  'EXPO_PUBLIC_WEB_PROXY_URL',
 ];
 
 const fromBuild = {
@@ -30,7 +31,11 @@ const fromBuild = {
   EXPO_PUBLIC_BYTEPLUS_API_KEY: process.env.EXPO_PUBLIC_BYTEPLUS_API_KEY,
   EXPO_PUBLIC_MISTRAL_API_KEY: process.env.EXPO_PUBLIC_MISTRAL_API_KEY,
   EXPO_PUBLIC_DOUBAO_SPEAKER_ID: process.env.EXPO_PUBLIC_DOUBAO_SPEAKER_ID,
+  EXPO_PUBLIC_WEB_PROXY_URL: process.env.EXPO_PUBLIC_WEB_PROXY_URL,
 };
+
+/** The web relay must be an https:// address (the keys travel through it; a page served over https cannot call http anyway). */
+export const isValidWebProxy = (url) => /^https:\/\/[^\s/]+/i.test(String(url ?? '').trim());
 
 const urls = {
   deeplBaseUrl: process.env.EXPO_PUBLIC_DEEPL_BASE_URL || 'https://api-free.deepl.com',
@@ -65,7 +70,9 @@ function apply(values) {
   env.byteplusKey = values.EXPO_PUBLIC_BYTEPLUS_API_KEY;
   env.mistralKey = values.EXPO_PUBLIC_MISTRAL_API_KEY;
   env.doubaoSpeakerId = values.EXPO_PUBLIC_DOUBAO_SPEAKER_ID;
-  env.webProxy = (values.EXPO_PUBLIC_WEB_PROXY_URL ?? '').trim().replace(/\/+$/, '') || undefined; // web version: the relay for DeepL / Doubao
+  // Web version: the relay for DeepL / Doubao. Anything but an https:// address is ignored (the setup screen says why).
+  const relay = (values.EXPO_PUBLIC_WEB_PROXY_URL ?? '').trim().replace(/\/+$/, '');
+  env.webProxy = isValidWebProxy(relay) ? relay : undefined;
   setWebProxy(env.webProxy);
   // DeepL Free keys end in ":fx" and only work on api-free.deepl.com; Pro keys on api.deepl.com.
   if (!process.env.EXPO_PUBLIC_DEEPL_BASE_URL && env.deeplKey) {
@@ -157,7 +164,8 @@ export async function loadStoredKeys() {
 export async function saveKeys(values) {
   const merged = { ...currentValues() };
   for (const name of FIELDS) {
-    const v = (values[name] ?? '').trim();
+    let v = (values[name] ?? '').trim();
+    if (name === 'EXPO_PUBLIC_WEB_PROXY_URL' && v && !isValidWebProxy(v)) v = ''; // not an https:// address: ignored (see the setup screen)
     merged[name] = v || undefined;
     if (v) await SecureStore.setItemAsync(name, v);
     else await SecureStore.deleteItemAsync(name);

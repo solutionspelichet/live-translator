@@ -38,6 +38,12 @@ const b64url = (s) => {
 /** Headers to add to the upstream WebSocket, carried in a sub-protocol (the one thing a browser WebSocket can send): `dc-h.<base64url(JSON)>`. */
 export const headersProtocol = (headers) => `dc-h.${b64url(JSON.stringify(headers))}`;
 
+/**
+ * Neutral sub-protocol offered next to the one that carries the headers: a browser closes a WebSocket whose server does not echo one of the
+ * offered sub-protocols, and the relay never echoes the header-carrying one (its content would be sent back). The relay echoes this one.
+ */
+export const RELAY_PROTOCOL = 'dualcast';
+
 /** Inverse of headersProtocol, used by the relay (and the tests). */
 export function parseHeadersProtocol(protocol) {
   const m = /^dc-h\.([A-Za-z0-9_-]+)$/.exec(String(protocol ?? '').trim());
@@ -77,7 +83,7 @@ export function openSocket(WebSocketImpl, url, { protocols, headers, webProtocol
     if (headers) return new WebSocketImpl(url, protocols, { headers });
     return protocols ? new WebSocketImpl(url, protocols) : new WebSocketImpl(url);
   }
-  if (headers && relay && needsWsProxy(url)) return new WebSocketImpl(proxyWsUrl(relay, url), [...(protocols ?? []), headersProtocol(headers)]);
+  if (headers && relay && needsWsProxy(url)) return new WebSocketImpl(proxyWsUrl(relay, url), [...(protocols ?? []), headersProtocol(headers), RELAY_PROTOCOL]);
   const wanted = webProtocols ?? protocols;
   return wanted ? new WebSocketImpl(url, wanted) : new WebSocketImpl(url);
 }
