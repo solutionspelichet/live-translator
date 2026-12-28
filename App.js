@@ -9,6 +9,7 @@ import MeetingsScreen from './src/components/MeetingsScreen';
 import UsageScreen from './src/components/UsageScreen';
 import SplitScreen from './src/components/SplitScreen';
 import SetupScreen from './src/components/SetupScreen';
+import WelcomeScreen from './src/components/WelcomeScreen';
 import TabBar from './src/components/TabBar';
 import TextScreen from './src/components/TextScreen';
 import ToolsScreen from './src/components/ToolsScreen';
@@ -65,6 +66,7 @@ export default function App() {
   const [meetingOn, setMeetingOn] = useState(ActiveMeeting.active); // a meeting is being recorded (📝 Réunions)
   const [fontsLoaded, fontsError] = useFonts({ Inter_400Regular, Inter_500Medium, Inter_600SemiBold, Inter_700Bold });
   setFontsReady(fontsLoaded);
+  const [fullSetup, setFullSetup] = useState(false); // first launch: the whole settings form asked for instead of the welcome screen
   const [tab, setTab] = useState('voice'); // bottom navigation: voice (translator) | text | tools | meetings | settings
   // Bumped after saving so the engine is rebuilt with the new keys.
   const [version, setVersion] = useState(0);
@@ -131,12 +133,25 @@ export default function App() {
       }}
     />
   );
-  // Keys missing (first start): the settings form alone, no navigation.
+  // Keys missing (first start): three questions, no navigation. The whole form is one tap away for who wants it.
   if (missingEnv(settings.strategy, { doubaoPreset: settings.doubaoVoiceKind !== 'clone' }).length) {
     return (
       <View style={[styles.flex, { backgroundColor: palette().bg }]}>
         {bar}
-        {setup}
+        {fullSetup ? (
+          <SetupScreen settings={settings} onPreviewTheme={setPreviewTheme} onPreviewLang={setPreviewLang} onBack={() => setFullSetup(false)} onDone={(saved) => { setPreviewTheme(null); setPreviewLang(null); setSettings(saved); setVersion((v) => v + 1); }} />
+        ) : (
+          <WelcomeScreen
+            settings={settings}
+            onPreviewLang={setPreviewLang}
+            onAllSettings={() => setFullSetup(true)}
+            onDone={(saved) => {
+              setPreviewLang(null);
+              setSettings(saved);
+              setVersion((v) => v + 1);
+            }}
+          />
+        )}
         {Platform.OS === 'web' && <AlertHost />}
       </View>
     );

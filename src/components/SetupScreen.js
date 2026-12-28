@@ -32,7 +32,7 @@ import LanguageFlags from '../i18n/LanguageFlags';
  * @param {{languages: {A: string, B: string}, autoStop: boolean}} props.settings
  * @param {(settings) => void} props.onDone  called with the saved settings
  */
-export default function SetupScreen({ settings, onDone, onPreviewTheme, onPreviewLang }) {
+export default function SetupScreen({ settings, onDone, onPreviewTheme, onPreviewLang, onBack }) {
   const [values, setValues] = useState(currentValues());
   const [languages, setLanguages] = useState(settings.languages);
   const [background, setBackground] = useState(settings.background);
@@ -65,6 +65,7 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   const mainFields = shownFields.filter(mainField);
   const extraFields = shownFields.filter((f) => !mainField(f));
   const [showExtraKeys, setShowExtraKeys] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false); // microphone, voice, background: folded away, the defaults suit most uses
   const [streamVoice, setStreamVoice] = useState(settings.streamVoice);
   const [speed, setSpeed] = useState(settings.speed);
   const [voiceBySpeaker, setVoiceBySpeaker] = useState(settings.voiceBySpeaker);
@@ -131,6 +132,12 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
   return (
     <SafeAreaView style={styles.root}>
       <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
+        {!!onBack && (
+          <Pressable onPress={onBack} hitSlop={12} style={styles.back} accessibilityRole="button">
+            <Icon name="back" size={18} color={palette().accent} />
+            <Text style={styles.backText}>Retour</Text>
+          </Pressable>
+        )}
         <Text style={styles.title}>Réglages</Text>
         <LanguageFlags
           value={uiLang}
@@ -394,6 +401,38 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         ))}
         </Section>
 
+        <Section title="Apparence" subtitle={THEME_CHOICES[theme].label} open={!!openSection.look} onToggle={() => toggle('look')}>
+          <View style={styles.chips}>
+            {Object.entries(THEME_CHOICES).map(([key, choice]) => (
+              <Chip
+                key={key}
+                label={choice.hint ? `${t(choice.label)} (${t(choice.hint)})` : t(choice.label)}
+                on={theme === key}
+                onPress={() => {
+                  setThemeChoice(key);
+                  onPreviewTheme?.(key); // the whole app changes at once, to see it before saving
+                }}
+              />
+            ))}
+          </View>
+        </Section>
+
+        <Pressable
+          style={styles.advanced}
+          onPress={() => setShowAdvanced((v) => !v)}
+          accessibilityRole="button"
+          accessibilityState={{ expanded: showAdvanced }}
+        >
+          <View style={styles.cardHeadText}>
+            <Text style={styles.advancedTitle}>Réglages avancés</Text>
+            <Text style={styles.cardSub}>Micro, voix, arrière-plan : les réglages par défaut conviennent le plus souvent.</Text>
+          </View>
+          <View style={showAdvanced ? styles.chevronOpen : null}>
+            <Icon name="chevron" size={18} color={palette().textMuted} />
+          </View>
+        </Pressable>
+        {showAdvanced && (
+        <>
         <Section title="Micro" subtitle={`${t(MIC_SOURCES[micSource].label)} · ${t('sensibilité {g}', { g: micGain === 'auto' ? t('auto') : formatGain(micGain) })}`} open={!!openSection.mic} onToggle={() => toggle('mic')}>
         {!web && (
           <>
@@ -657,22 +696,6 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
         </>)}
         </Section>
 
-        <Section title="Apparence" subtitle={THEME_CHOICES[theme].label} open={!!openSection.look} onToggle={() => toggle('look')}>
-          <View style={styles.chips}>
-            {Object.entries(THEME_CHOICES).map(([key, choice]) => (
-              <Chip
-                key={key}
-                label={choice.hint ? `${t(choice.label)} (${t(choice.hint)})` : t(choice.label)}
-                on={theme === key}
-                onPress={() => {
-                  setThemeChoice(key);
-                  onPreviewTheme?.(key); // the whole app changes at once, to see it before saving
-                }}
-              />
-            ))}
-          </View>
-        </Section>
-
         {!web && (
         <Section title="Arrière-plan" subtitle={background ? 'actif écran éteint' : 'désactivé'} open={!!openSection.bg} onToggle={() => toggle('bg')}>
         <Pressable
@@ -703,6 +726,8 @@ export default function SetupScreen({ settings, onDone, onPreviewTheme, onPrevie
           </>
         )}
         </Section>
+        )}
+        </>
         )}
         {web && (
           <Section title="Version web" subtitle="écran allumé, page au premier plan" open={!!openSection.web} onToggle={() => toggle('web')}>
@@ -831,6 +856,10 @@ const styles = themedStyles((c) => StyleSheet.create({
   cardTitle: { color: c.text, fontSize: 17, fontWeight: '600', letterSpacing: -0.2 },
   cardSub: { color: c.textMuted, fontSize: 13, marginTop: 2 },
   chevronOpen: { transform: [{ rotate: '90deg' }] },
+  back: { flexDirection: 'row', alignItems: 'center', gap: 6, alignSelf: 'flex-start', marginBottom: 10 },
+  backText: { color: c.accent, fontSize: 16, fontWeight: '600' },
+  advanced: { flexDirection: 'row', alignItems: 'center', gap: 12, paddingHorizontal: 16, paddingVertical: 14, marginTop: 20 },
+  advancedTitle: { color: c.textSoft, fontSize: 15, fontWeight: '600' },
   voiceRow: { gap: 4, marginBottom: 6 },
   gainHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginTop: 16 },
   labelInline: { color: c.textSoft, fontSize: 14 },

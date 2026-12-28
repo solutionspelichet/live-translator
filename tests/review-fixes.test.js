@@ -22,3 +22,19 @@ test('health: a session that reconnects is told to the screen, and cleared when 
   const health = b.events.filter((e) => e.type === 'health').map((e) => e.text);
   assert.deepEqual(health, ['Reconnexion au service…', null]);
 });
+
+test('welcome screen: each service asks for the keys it cannot work without, and says what is missing', async () => {
+  const { ONBOARDING_SERVICES, onboardingBlocker, pairProblem } = await import('../src/utils/onboarding.js');
+  const { requiredFields } = await import('../src/config/env.js').catch(() => ({}));
+  for (const s of ONBOARDING_SERVICES) {
+    if (requiredFields) assert.deepEqual(s.keys.map((k) => k.name).sort(), requiredFields(s.id, { doubaoPreset: s.settings?.doubaoVoiceKind === 'preset' }).sort(), s.id);
+    assert.ok(s.keys.filter((k) => !k.plain).every((k) => /^https:\/\//.test(k.url)), s.id);
+  }
+  const fr_en = { A: 'fr', B: 'en' };
+  assert.equal(onboardingBlocker('gemini', fr_en, {}).field, 'EXPO_PUBLIC_GEMINI_API_KEY');
+  assert.equal(onboardingBlocker('gemini', fr_en, { EXPO_PUBLIC_GEMINI_API_KEY: '  ' }).field, 'EXPO_PUBLIC_GEMINI_API_KEY');
+  assert.equal(onboardingBlocker('gemini', fr_en, { EXPO_PUBLIC_GEMINI_API_KEY: 'k' }), null);
+  assert.equal(pairProblem('doubao', { A: 'fr', B: 'de' }).key, "Doubao exige que l'une des deux langues soit le chinois ou l'anglais");
+  assert.equal(pairProblem('doubao', { A: 'en', B: 'zh' }), null);
+  assert.equal(pairProblem('gemini', { A: 'fr', B: 'fr' }).key, 'Choisissez deux langues différentes.');
+});
